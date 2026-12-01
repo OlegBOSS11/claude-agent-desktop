@@ -7,7 +7,7 @@ Claude Agent Desktop v8
 • Temperature, DeepSeek think-фильтр
 """
 
-import os, sys, json, shutil, threading, uuid, subprocess, platform, re
+import os, sys, json, shutil, threading, uuid, subprocess, platform, re, time
 import urllib.request
 from pathlib import Path
 from datetime import datetime
@@ -237,8 +237,11 @@ def load_settings():
                 d.update(json.load(f))
     except Exception:
         pass
-    # Загружаем API-ключ из системного хранилища (keyring)
-    if KEYRING_AVAILABLE:
+    # Ключ в файле есть только если запись в keyring не удалась/не подтвердилась
+    # при последнем сохранении — тогда он актуальнее, чем запись в keyring.
+    if not isinstance(d.get("api_key"), str):
+        d["api_key"] = ""
+    if KEYRING_AVAILABLE and not d["api_key"]:
         try:
             stored_key = keyring.get_password(_KEYRING_SERVICE, _KEYRING_USER)
             if stored_key:
@@ -250,10 +253,13 @@ def load_settings():
 def save_settings(s):
     # Сохраняем API-ключ в системное хранилище, из файла убираем
     s_to_file = s.copy()
+    key = s.get("api_key", "")
     if KEYRING_AVAILABLE:
         try:
-            keyring.set_password(_KEYRING_SERVICE, _KEYRING_USER, s.get("api_key", ""))
-            s_to_file["api_key"] = ""  # не хранить в plaintext
+            keyring.set_password(_KEYRING_SERVICE, _KEYRING_USER, key)
+            # Некоторые backend'ы молча ничего не сохраняют — проверяем чтением
+            if (keyring.get_password(_KEYRING_SERVICE, _KEYRING_USER) or "") == key:
+                s_to_file["api_key"] = ""  # не хранить в plaintext
         except Exception:
             pass  # если keyring недоступен — fallback в файл
     try:
@@ -277,13 +283,23 @@ class ChatHistory:
     def load_chat(self, cid):
         p = HISTORY_DIR / f"{cid}.json"
         if not p.exists(): return None
-        with open(p, "r", encoding="utf-8") as f: return json.load(f)
+        try:
+            with open(p, "r", encoding="utf-8") as f: d = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(d, dict): return None
+        msgs = d.get("messages")
+        d["messages"] = [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
+        d["title"] = str(d.get("title") or "")
+        return d
     def list_chats(self):
         chats = []
         for f in HISTORY_DIR.glob("*.json"):
             try:
                 with open(f, "r", encoding="utf-8") as fh: d = json.load(fh)
-                chats.append({"id": d.get("id", f.stem), "title": d.get("title", ""), "updated": d.get("updated", "")})
+                # id = имя файла: по нему чат загружается и удаляется
+                chats.append({"id": f.stem, "title": str(d.get("title") or ""),
+                              "updated": str(d.get("updated") or "")})
             except Exception: pass
         chats.sort(key=lambda x: x.get("updated", ""), reverse=True); return chats
     def delete_chat(self, cid):
@@ -309,6 +325,19 @@ class ChatHistory:
 hist = ChatHistory()
 
 _URL_RE = r'https?://[^\s\)\]\},<>\"\'`]+'
+# Блок кода: ```язык\n...``` (язык может содержать «+», «-», «#» и т.п.: c++, objective-c)
+_CODE_RE = r'```([^\n`]*)\n(.*?)```'
+# Максимальная высота одного текстового поля (без масштаба); дальше — своя прокрутка.
+# Без ограничения очень длинный ответ (>32767 px) роняет приложение на X11 (BadAlloc).
+MAX_TEXTBOX_H = 1000
+
+
+def _strip_think(text: str) -> str:
+    """Убрать блоки рассуждений <think>…</think>, в т.ч. незакрытый блок в конце
+    (ответ прерван посреди рассуждений)."""
+    text = re.sub(r'<think>.*?</think>', '', str(text or ""), flags=re.DOTALL)
+    text = re.sub(r'<think>.*\Z', '', text, flags=re.DOTALL)
+    return text.strip()
 
 
 def _clean_url(url: str) -> str:
@@ -612,10 +641,14 @@ class ChatApp(_DnDBase):
         self.chat_messages: List[Dict] = []
         self.chat_title = T("new_chat")
         self._bg_image = None; self._bg_label = None
+        self._req_id = 0              # id текущего запроса: поздние ответы старых потоков игнорируются
+        self._req_reply_to = None     # индекс сообщения пользователя, на которое идёт ответ
+        self._sidebar_limit = 30
 
         self._build_ui()
         if self.settings.get("api_key"):
             self.model_pill.configure(text=f"  {self.settings.get('model','?')}  ")
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _rebuild_ui(self):
         """Пересобрать весь интерфейс (для смены темы/языка на лету)."""
@@ -638,12 +671,15 @@ class ChatApp(_DnDBase):
         if saved_msgs:
             for w in self.chat_scroll.winfo_children(): w.destroy()
             for m in saved_msgs:
-                self._add_msg_w(m.get("text",""), m.get("sender","user"), m.get("files"))
+                self._add_msg_w(m.get("text",""), m.get("sender","user"), m.get("files"), msg=m)
         if self.settings.get("api_key"):
             self.model_pill.configure(text=f"  {self.settings.get('model','?')}  ")
         if self.agent:
             self.status_dot.configure(text_color=C["ok"])
             self.status_text.configure(text=T("connected"), text_color=C["ok"])
+        # Прикреплённые файлы остаются — показываем их в новой панели
+        self._last_input_h = 0
+        self._refresh_files_bar()
 
     def _fs(self): return self.settings.get("font_size", 14)
     def _f(self, delta=0): return ctk.CTkFont(size=max(self._fs() + delta, 8))
@@ -972,14 +1008,15 @@ class ChatApp(_DnDBase):
         # Фильтр поиска
         query = self.search_var.get().strip().lower() if hasattr(self, 'search_var') else ""
         if query:
-            chats = [c for c in chats if query in c.get("title", "").lower()]
+            chats = [c for c in chats if query in str(c.get("title") or "").lower()]
 
         if not chats:
             txt = T("not_found") if query else T("no_chats")
             ctk.CTkLabel(self.chats_list, text=txt, font=self._f(-3),
                           text_color=C["text3"]).pack(pady=20)
             return
-        for ch in chats[:30]:
+        limit = getattr(self, "_sidebar_limit", 30)
+        for ch in chats[:limit]:
             cid = ch["id"]; active = cid == self.chat_id
             bf = ctk.CTkFrame(self.chats_list,
                 fg_color=C["sidebar_active"] if active else "transparent", corner_radius=6,
@@ -993,7 +1030,7 @@ class ChatApp(_DnDBase):
                 command=lambda c=cid: self._delete_chat(c)).pack(side="right", padx=(0, 4))
 
             # Обрезаем по пробелу чтобы не на полуслове
-            raw = ch["title"].strip()
+            raw = " ".join(str(ch.get("title") or "").split())  # без переводов строк
             max_len = 28
             if len(raw) > max_len:
                 cut = raw[:max_len].rsplit(" ", 1)[0]
@@ -1010,18 +1047,30 @@ class ChatApp(_DnDBase):
             lbl.bind("<Button-1>", lambda e, c=cid: self._load_chat(c))
             bf.bind("<Button-1>", lambda e, c=cid: self._load_chat(c))
 
+        if len(chats) > limit:
+            more = ctk.CTkButton(self.chats_list, text=f"… +{len(chats) - limit}", height=26,
+                corner_radius=6, fg_color="transparent", hover_color=C["sidebar_hover"],
+                text_color=C["text3"], font=self._f(-3), command=self._sidebar_more)
+            more.pack(fill="x", padx=6, pady=(4, 6))
+
+    def _sidebar_more(self):
+        self._sidebar_limit = getattr(self, "_sidebar_limit", 30) + 50
+        self._refresh_sidebar()
+
     def _load_chat(self, cid):
         if self._busy_notice(): return
         data = hist.load_chat(cid)
         if not data: return
-        self.chat_id = cid; self.chat_title = data.get("title","Чат")
+        self.chat_id = cid; self.chat_title = data.get("title") or "Чат"
         self.chat_messages = data.get("messages", [])
         for w in self.chat_scroll.winfo_children(): w.destroy()
         for m in self.chat_messages:
-            s, t = m.get("sender","user"), m.get("text","")
-            fl = [Path(f) for f in m.get("files",[])] if m.get("files") else None
-            if s in ("user","bot"): self._add_msg_w(t, s, files=fl)
+            s, t = m.get("sender","user"), str(m.get("text") or "")
+            files = m.get("files")
+            fl = [Path(f) for f in files] if isinstance(files, list) and files else None
+            if s in ("user","bot"): self._add_msg_w(t, s, files=fl, msg=m)
             else: self._sys_msg(t)
+        self._scroll_down()
         # Память агента не хранится на диске: начинаем новый поток и при первом
         # запросе передаём агенту краткую историю загруженного чата
         self._new_thread()
@@ -1030,7 +1079,10 @@ class ChatApp(_DnDBase):
     def _delete_chat(self, cid):
         if cid == self.chat_id and self._busy_notice(): return
         hist.delete_chat(cid)
-        if cid == self.chat_id: self._new_chat()
+        if cid == self.chat_id:
+            # Иначе _new_chat() → _save_current() записал бы удалённый чат обратно
+            self.chat_messages = []
+            self._new_chat()
         else: self._refresh_sidebar()
 
     def _save_current(self):
@@ -1070,14 +1122,31 @@ class ChatApp(_DnDBase):
 
     # ==================== MESSAGES ====================
 
-    def _add_msg(self, text, sender="user", files=None):
+    def _add_msg(self, text, sender="user", files=None, reply_to=None, scroll=True):
+        if sender == "bot":
+            # Рассуждения <think> (в т.ч. незакрытые) не сохраняем: они не показываются,
+            # но попадали бы в «Копировать» и в историю для агента
+            text = _strip_think(text) or "Нет ответа"
         msg = {"sender": sender, "text": text}
         if files: msg["files"] = [str(f) for f in files]
+        if reply_to is not None: msg["reply_to"] = reply_to
         self.chat_messages.append(msg)
-        self._add_msg_w(text, sender, files)
+        self._add_msg_w(text, sender, files, msg=msg, scroll=scroll)
         self._save_current()
 
-    def _add_msg_w(self, text, sender="user", files=None):
+    def _user_idx_for(self, msg):
+        """Индекс сообщения пользователя, на которое отвечает сообщение бота msg."""
+        msgs = self.chat_messages
+        ok = lambda i: isinstance(i, int) and 0 <= i < len(msgs) and msgs[i].get("sender") == "user"
+        if msg is not None:
+            if ok(msg.get("reply_to")):
+                return msg["reply_to"]
+            pos = next((i for i, m in enumerate(msgs) if m is msg), None)
+            if pos is not None:
+                return next((i for i in range(pos - 1, -1, -1) if ok(i)), None)
+        return next((i for i in range(len(msgs) - 1, -1, -1) if ok(i)), None)
+
+    def _add_msg_w(self, text, sender="user", files=None, msg=None, scroll=True):
         is_user = sender == "user"
         fs = self._fs()
 
@@ -1114,28 +1183,34 @@ class ChatApp(_DnDBase):
 
         # URL cleanup for bot
         display_text = text
+        num = {}
         if sender == "bot":
-            # Убрать блок рассуждений <think>...</think>
-            display_text = re.sub(r'<think>.*?</think>', '', display_text, flags=re.DOTALL).strip()
+            # Убрать блоки рассуждений <think>...</think> (и незакрытый в конце)
+            display_text = _strip_think(display_text)
+            text = display_text  # «Копировать» — без рассуждений
+            # Ссылки ищем только вне блоков кода: код показывается и копируется как есть
+            urls_in_text = _find_urls(re.sub(_CODE_RE, " ", display_text, flags=re.DOTALL))[:10]
+            num = {u: i for i, u in enumerate(urls_in_text, 1)}
 
-            urls_in_text = _find_urls(display_text)[:10]
-            if urls_in_text:
-                # Одна замена по регулярке: «a.com» не портит «a.com/x», хвостовая
-                # пунктуация и markdown (**, `) остаются в тексте
-                num = {u: i for i, u in enumerate(urls_in_text, 1)}
-                display_text = re.sub(
-                    _URL_RE, lambda m: (f"[{num[_clean_url(m.group(0))]}]"
-                                        + m.group(0)[len(_clean_url(m.group(0))):])
-                    if _clean_url(m.group(0)) in num else m.group(0), display_text)
-            display_text = re.sub(r'\[([^\]]+)\]\(\[(\d+)\]\)', r'\1 [\2]', display_text)
+        def linkify(s):
+            if not num:
+                return s
+            # Одна замена по регулярке: «a.com» не портит «a.com/x», хвостовая
+            # пунктуация и markdown (**, `) остаются в тексте
+            s = re.sub(
+                _URL_RE, lambda m: (f"[{num[_clean_url(m.group(0))]}]"
+                                    + m.group(0)[len(_clean_url(m.group(0))):])
+                if _clean_url(m.group(0)) in num else m.group(0), s)
+            return re.sub(r'\[([^\]]+)\]\(\[(\d+)\]\)', r'\1 [\2]', s)
+
+        # Разбиваем на текст и блоки кода
+        parts = re.split(_CODE_RE, display_text, flags=re.DOTALL)
+        if sender == "bot" and len(parts) == 1:
+            display_text = linkify(display_text)
 
         lines = display_text.count("\n") + 1
         for line in display_text.split("\n"): lines += len(line) // 75
         height = min(max(lines * (fs + 5) + 6, 24), 600)
-
-        # Разбиваем на текст и блоки кода
-        code_pattern = r'```(\w*)\n(.*?)```'
-        parts = re.split(code_pattern, display_text, flags=re.DOTALL)
 
         if sender == "bot" and len(parts) > 1:
             # Есть блоки кода — рендерим по частям
@@ -1143,7 +1218,7 @@ class ChatApp(_DnDBase):
             while i < len(parts):
                 if i + 2 < len(parts) and (i % 3 == 1):
                     # parts[i] = язык, parts[i+1] = код
-                    lang = parts[i] or "code"
+                    lang = parts[i].strip() or "code"
                     code = parts[i + 1].strip()
 
                     # Рамка для блока кода
@@ -1179,7 +1254,7 @@ class ChatApp(_DnDBase):
                     i += 2
                 else:
                     # Обычный текст
-                    txt_part = parts[i].strip()
+                    txt_part = linkify(parts[i]).strip()
                     if txt_part:
                         t_lines = txt_part.count("\n") + 1
                         for ln in txt_part.split("\n"): t_lines += len(ln) // 75
@@ -1253,11 +1328,11 @@ class ChatApp(_DnDBase):
         _make_action(actions, "📋", "Копировать", _copy_all)
 
         if sender == "bot":
-            def _retry():
+            def _retry(bot_msg=msg):
                 if self._busy_notice():
                     return
-                idx = next((i for i in range(len(self.chat_messages) - 1, -1, -1)
-                            if self.chat_messages[i].get("sender") == "user"), None)
+                # Вопрос, на который отвечает именно этот пузырь
+                idx = self._user_idx_for(bot_msg)
                 if idx is None:
                     return
                 m = self.chat_messages[idx]
@@ -1265,13 +1340,13 @@ class ChatApp(_DnDBase):
                 # вопрос и прошлый ответ дважды
                 self._new_thread()
                 self._start_request(m.get("agent_text") or m.get("text", ""),
-                                    self.chat_messages[:idx])
+                                    self.chat_messages[:idx], reply_to=idx)
 
             _make_action(actions, "🔄", "Повторить", _retry)
             self._detect_files(bubble, text)
             self._detect_links(bubble, text)
 
-        self._scroll_down()
+        self._scroll_down(force=scroll)
 
     def _fit_textbox(self, tb, extra=0, force=False):
         """Высота CTkTextbox по фактическому числу строк после переноса (вместо оценки
@@ -1295,6 +1370,12 @@ class ChatApp(_DnDBase):
                 line_px = tkfont.Font(font=inner.cget("font")).metrics("linespace")
                 scale = tb._get_widget_scaling() if hasattr(tb, "_get_widget_scaling") else 1.0
                 h = int((n * line_px + 8) / scale) + extra
+                if h > MAX_TEXTBOX_H:
+                    # Очень длинный текст: ограниченная высота + собственная прокрутка
+                    h = MAX_TEXTBOX_H
+                    if not getattr(tb, "_scrollbars_activated", True):
+                        tb._scrollbars_activated = True
+                        tb._check_if_scrollbars_needed()
                 if abs(h - int(tb.cget("height"))) > 1:
                     tb.configure(height=max(h, 20))
             except Exception:
@@ -1312,7 +1393,8 @@ class ChatApp(_DnDBase):
         """Найти URL в тексте и показать как кликабельные номерки."""
         import webbrowser
         # Ссылки ищем в видимом тексте (без блока рассуждений <think>)
-        visible = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
+        # и вне блоков кода — та же нумерация, что в тексте пузыря
+        visible = re.sub(_CODE_RE, " ", _strip_think(text), flags=re.DOTALL)
         urls = _find_urls(visible)
         if not urls: return
 
@@ -1382,8 +1464,73 @@ class ChatApp(_DnDBase):
             text_color=C["text3"], wraplength=550, justify="center").pack()
         self._scroll_down()
 
-    def _scroll_down(self):
-        self.chat_scroll._parent_canvas.yview_moveto(1.0)
+    def _near_bottom(self):
+        """Лента прокручена (почти) до конца — тогда новое содержимое прокручивает её."""
+        try:
+            return self.chat_scroll._parent_canvas.yview()[1] >= 0.98
+        except Exception:
+            return True
+
+    def _scroll_down(self, force=True):
+        """Прокрутить ленту вниз; force=False — только если пользователь и так внизу
+        (не мешать читать начало ответа во время стриминга)."""
+        self._schedule_prune()
+        if not force and not self._near_bottom():
+            return
+        canvas = self.chat_scroll._parent_canvas
+        canvas.yview_moveto(1.0)
+
+        def _again():
+            try:
+                if canvas.winfo_exists(): canvas.yview_moveto(1.0)
+            except Exception:
+                pass
+        self.after_idle(_again)  # после пересчёта scrollregion
+
+    # Предельная высота ленты (px). Окно X11 выше 32767 px «заворачивается»:
+    # нижние сообщения длинного чата становятся недоступны. Старые виджеты
+    # убираются из ленты (в истории чата они остаются).
+    MAX_FEED_PX = 30000
+
+    def _schedule_prune(self):
+        if getattr(self, "_prune_pending", False):
+            return
+        self._prune_pending = True
+        self.after(50, self._prune_feed)
+
+    def _prune_feed(self):
+        self._prune_pending = False
+        try:
+            feed = self.chat_scroll
+            if not feed.winfo_exists():
+                return
+            feed.update_idletasks()
+            total = feed.winfo_reqheight()
+            if total <= self.MAX_FEED_PX:
+                return
+            near = self._near_bottom()
+            lbl = getattr(self, "_pruned_label", None)
+            if lbl is not None and not lbl.winfo_exists():
+                lbl = self._pruned_label = None
+            stream = getattr(self, "_stream_outer", None)
+            kids = [w for w in feed.winfo_children() if w is not lbl]
+            for w in kids[:-1]:  # последнее сообщение не трогаем
+                if total <= self.MAX_FEED_PX or w is stream:
+                    break
+                total -= w.winfo_reqheight() + 4  # + pady
+                w.destroy()
+            if lbl is None:
+                rest = [w for w in feed.winfo_children()]
+                f = ctk.CTkFrame(feed, fg_color="transparent")
+                f.pack(fill="x", padx=10, pady=2, before=rest[0]) if rest else f.pack(fill="x")
+                ctk.CTkLabel(f, text="↑ Ранние сообщения скрыты из ленты (сохранены в истории; "
+                             "полный чат — 💾 экспорт)", font=self._f(-4),
+                             text_color=C["text3"], wraplength=550).pack()
+                self._pruned_label = f
+            if near:
+                self._scroll_down()
+        except Exception:
+            pass
 
     # ==================== FILES ====================
 
@@ -1506,7 +1653,7 @@ class ChatApp(_DnDBase):
             text += "\n\n" + "\n".join(lines)
         # Полный текст для агента (с инструкциями по файлам) — нужен для «Повторить»
         self.chat_messages[-1]["agent_text"] = text
-        self._start_request(text, self.chat_messages[:-1])
+        self._start_request(text, self.chat_messages[:-1], reply_to=len(self.chat_messages) - 1)
 
     # ---------- Поток памяти агента ----------
 
@@ -1521,8 +1668,12 @@ class ChatApp(_DnDBase):
             pass
         self._seed_history = True
 
-    def _start_request(self, agent_text, history_before):
-        """Отправить запрос агенту. history_before — видимые сообщения чата до этого запроса."""
+    # Ответ прерывается, если от агента нет новых токенов столько секунд
+    STREAM_IDLE_TIMEOUT = 300
+
+    def _start_request(self, agent_text, history_before, reply_to=None):
+        """Отправить запрос агенту. history_before — видимые сообщения чата до этого запроса;
+        reply_to — индекс сообщения пользователя, на которое будет ответ."""
         if self.is_processing:
             return
         if not self.agent and not self._init_agent():
@@ -1537,16 +1688,36 @@ class ChatApp(_DnDBase):
                 self._new_thread()
                 self._sys_msg("ℹ️ Память агента заполнена — продолжаю с краткой историей чата")
             if self._seed_history:
-                agent_text = build_history_preamble(history_before) + agent_text
+                # Без рассуждений <think> (старые чаты могли их сохранить)
+                clean = [dict(m, text=_strip_think(m.get("text", "")))
+                         if m.get("sender") == "bot" else m for m in history_before]
+                agent_text = build_history_preamble(clean) + agent_text
                 self._seed_history = False
         except ImportError:
             pass
+        self._req_id += 1
+        rid = self._req_id
+        self._req_reply_to = reply_to
         self.is_processing = True
-        self._stop_event = threading.Event()
+        self._stop_event = stop_event = threading.Event()
+        self._last_activity = time.monotonic()
         self.send_btn.configure(text="■", fg_color=C["err"], hover_color="#B91C1C",
             command=self._stop_gen)
         self._show_streaming_bubble()
-        threading.Thread(target=self._process_stream, args=(agent_text,), daemon=True).start()
+        threading.Thread(target=self._process_stream,
+                         args=(agent_text, rid, stop_event, self.agent, self.session_config),
+                         daemon=True).start()
+        self.after(1000, self._watchdog, rid)
+
+    def _watchdog(self, rid):
+        """Таймаут бездействия: нет токенов STREAM_IDLE_TIMEOUT секунд — прервать ответ."""
+        if rid != self._req_id or not self.is_processing:
+            return
+        if time.monotonic() - getattr(self, "_last_activity", time.monotonic()) > self.STREAM_IDLE_TIMEOUT:
+            mins = max(1, round(self.STREAM_IDLE_TIMEOUT / 60))
+            self._finish_stopped(f"⏱ Ответ прерван: нет активности {mins} мин.")
+            return
+        self.after(1000, self._watchdog, rid)
 
     def _busy_notice(self):
         """True (и сообщение), если идёт генерация — переключать чат/настройки нельзя."""
@@ -1556,9 +1727,23 @@ class ChatApp(_DnDBase):
         return False
 
     def _stop_gen(self):
-        """Остановить генерацию."""
+        """Остановить генерацию: интерфейс освобождается сразу, не дожидаясь, пока
+        фоновый поток дойдёт до проверки флага (например, во время вызова инструмента)."""
+        if self.is_processing:
+            self._finish_stopped("■ Генерация остановлена.")
+        elif hasattr(self, '_stop_event'):
+            self._stop_event.set()
+
+    def _finish_stopped(self, note):
+        """Завершить текущий запрос с частичным ответом и пометкой note.
+        Поздние токены/результат старого потока игнорируются (сменился _req_id)."""
+        if not self.is_processing:
+            return
         if hasattr(self, '_stop_event'):
             self._stop_event.set()
+        partial = _strip_think(getattr(self, "_stream_text", "")) or "Нет ответа"
+        self._req_id += 1  # старый поток больше ничего не изменит
+        self._finalize(f"{partial}\n\n{note}", stopped=True)
 
     def _show_streaming_bubble(self):
         """Создать пузырь для стриминга."""
@@ -1592,10 +1777,15 @@ class ChatApp(_DnDBase):
         self._stream_flush_pending = False
         self._scroll_down()
 
-    def _append_stream(self, chunk):
+    def _append_stream(self, chunk, rid=None):
         """Накапливает текст стриминга. UI обновляется батчами через _flush_stream (~60fps)."""
+        if rid is not None and rid != self._req_id:
+            return  # токен от уже завершённого/остановленного запроса
+        if not self.is_processing:
+            return
         if not hasattr(self, '_stream_tb') or not self._stream_tb.winfo_exists():
             return
+        self._last_activity = time.monotonic()
         self._stream_text += chunk
         # Защита от утечки памяти при очень длинных ответах
         if len(self._stream_text) > 200_000:
@@ -1619,6 +1809,9 @@ class ChatApp(_DnDBase):
 
         display = display or T("thinking")
         shown = getattr(self, "_stream_shown", "")
+        near = self._near_bottom()  # до добавления текста
+        inner = self._stream_tb._textbox
+        inner_at_end = inner.yview()[1] >= 0.999
         self._stream_tb.configure(state="normal")
         if shown and display.startswith(shown):
             # Дописываем только новый фрагмент — без перерисовки всего ответа
@@ -1629,58 +1822,56 @@ class ChatApp(_DnDBase):
         self._stream_tb.configure(state="disabled")
         self._stream_shown = display
         self._fit_textbox(self._stream_tb, force=True)
-        self._scroll_down()
+        if inner_at_end:
+            inner.see("end")  # поле достигло предельной высоты — показываем хвост
+        if near:
+            self._scroll_down()
 
-    def _process_stream(self, text):
-        # Автоматический таймаут 5 минут — предотвращает вечное зависание UI
-        stop_event = self._stop_event
-        timed_out = threading.Event()
-
-        def _on_timeout():
-            timed_out.set()
-            stop_event.set()
-
-        _timeout_timer = threading.Timer(300, _on_timeout)
-        _timeout_timer.daemon = True
-        _timeout_timer.start()
+    def _process_stream(self, text, rid, stop_event, agent, session_config):
         try:
             from claude_agent_v3 import run_agent_stream
             r = run_agent_stream(
-                self.agent, text,
-                session_config=self.session_config,
-                on_token=lambda chunk: self._ui(self._append_stream, chunk),
+                agent, text,
+                session_config=session_config,
+                on_token=lambda chunk: self._ui(self._append_stream, chunk, rid),
                 stop_event=stop_event,
             )
-            answer = r.get("output", "Нет ответа")
+            answer = r.get("output") or "Нет ответа"
             if r.get("stopped"):
-                if r.get("error"):
-                    note = f"⚠️ Ответ прерван ошибкой: {r['error']}"
-                elif timed_out.is_set():
-                    note = "⏱ Ответ прерван по таймауту (5 мин)."
-                else:
-                    note = "■ Генерация остановлена."
-                answer = f"{answer}\n\n{note}"
-            self._ui(self._on_stream_done, answer, bool(r.get("stopped")))
+                note = (f"⚠️ Ответ прерван ошибкой: {r['error']}" if r.get("error")
+                        else "■ Генерация остановлена.")
+                answer = f"{_strip_think(answer) or 'Нет ответа'}\n\n{note}"
+            self._ui(self._on_stream_done, answer, bool(r.get("stopped")), rid)
         except Exception as e:
-            self._ui(self._on_err, str(e))
-        finally:
-            _timeout_timer.cancel()
+            self._ui(self._on_err, str(e), rid)
 
-    def _on_stream_done(self, answer, stopped=False):
+    def _on_stream_done(self, answer, stopped=False, rid=None):
         """Стриминг завершён — заменить стриминг-пузырь на нормальный."""
+        if rid is not None and rid != self._req_id:
+            return  # запрос уже завершён (остановлен/таймаут) — результат устарел
+        if not self.is_processing:
+            return
+        self._finalize(answer, stopped)
+
+    def _finalize(self, answer, stopped):
+        """Заменить стриминг-пузырь обычным сообщением и освободить интерфейс."""
         if stopped:
             # Прерванный ход может оставить в checkpoint вызов инструмента без
             # ответа — следующий запрос на том же thread_id API отклонит.
             # Начинаем новый поток памяти агента с краткой историей чата.
             self._new_thread()
+        near = self._near_bottom()
         # Удаляем стриминг-пузырь
         if hasattr(self, '_stream_outer') and self._stream_outer.winfo_exists():
             self._stream_outer.destroy()
         # Добавляем нормальное сообщение
         self.is_processing = False
-        self.send_btn.configure(text="↑", fg_color=C["accent"],
-            hover_color=C["accent_h"], command=self._send)
-        self._add_msg(answer, "bot")
+        try:
+            self.send_btn.configure(text="↑", fg_color=C["accent"],
+                hover_color=C["accent_h"], command=self._send)
+        except Exception:
+            pass
+        self._add_msg(answer, "bot", reply_to=self._req_reply_to, scroll=near)
 
     # ==================== COMMANDS ====================
 
@@ -1736,9 +1927,15 @@ class ChatApp(_DnDBase):
             self._sys_msg(f"{T('agent_ready')}  •  {model_id}"); return True
         except ImportError: self._sys_msg("⚠️ Не найден claude_agent_v3.py"); return False
         except Exception as e:
-            self._sys_msg(f"⚠️ {e}"); self.status_dot.configure(text_color=C["err"]); return False
+            self._sys_msg(f"⚠️ {e}"); self.status_dot.configure(text_color=C["err"])
+            self.status_text.configure(text=T("disconnected"), text_color=C["text3"])
+            return False
 
-    def _on_err(self, err):
+    def _on_err(self, err, rid=None):
+        if rid is not None and rid != self._req_id:
+            return  # ошибка уже остановленного запроса
+        if not self.is_processing:
+            return
         # Удаляем стриминг-пузырь если есть
         if hasattr(self, '_stream_outer') and self._stream_outer.winfo_exists():
             self._stream_outer.destroy()
@@ -1759,12 +1956,16 @@ class ChatApp(_DnDBase):
     def _on_saved(self, s):
         old = self.settings; self.settings = s
         need_rebuild = False
+        agent_reset = False
 
         if (s.get("model") != old.get("model") or s.get("base_url") != old.get("base_url") or
             s.get("api_key") != old.get("api_key") or s.get("output_dir") != old.get("output_dir") or
             s.get("temperature") != old.get("temperature") or
             s.get("vision_model") != old.get("vision_model")):
             self.agent = None
+            agent_reset = True
+            if s.get("output_dir") != old.get("output_dir"):
+                self._warned_output_dir = False
 
         if (s.get("theme") != old.get("theme") or s.get("language") != old.get("language") or
             s.get("font_size") != old.get("font_size") or s.get("bubble_color") != old.get("bubble_color")):
@@ -1772,6 +1973,22 @@ class ChatApp(_DnDBase):
 
         if need_rebuild:
             self._rebuild_ui()
+        if agent_reset:
+            # Агент будет пересоздан при следующем запросе — не показываем «Подключен»
+            self.model_pill.configure(text=f"  {s.get('model', '?')}  ")
+            self.status_dot.configure(text_color=C["warn"])
+            self.status_text.configure(text=T("reconnecting"), text_color=C["text3"])
+
+    def _on_close(self):
+        """Закрытие окна: идущий ответ останавливается, частичный текст сохраняется."""
+        try:
+            if self.is_processing:
+                self._finish_stopped("■ Генерация остановлена (окно закрыто).")
+            else:
+                self._save_current()
+        except Exception:
+            pass
+        self.destroy()
 
     def _new_chat(self):
         if self._busy_notice(): return

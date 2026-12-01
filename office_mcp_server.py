@@ -58,8 +58,12 @@ core.set_dirs(output_dir=ARGS.output_dir, work_dir=ARGS.work_dir)
 # MCP Python SDK 2.x (MCPServer) или 1.x (FastMCP) — API регистрации одинаковый
 try:
     from mcp.server.mcpserver import MCPServer as _Server, Image
+    from mcp.server.mcpserver.exceptions import ToolError
+    _SDK_V2 = True
 except ImportError:
     from mcp.server.fastmcp import FastMCP as _Server, Image
+    from mcp.server.fastmcp.exceptions import ToolError
+    _SDK_V2 = False
 from mcp.types import ToolAnnotations
 
 
@@ -123,13 +127,18 @@ def image_view(filename: str, max_size: int = 1568) -> Image:
         filename: Имя файла или полный путь
         max_size: Максимальная сторона в пикселях (по умолчанию 1568)
     """
+    # ToolError — текст ошибки доходит до клиента (прочие исключения SDK 2.x скрывает)
     path = core._resolve_file(filename)
     if not path:
-        raise ValueError(f"Файл не найден: {filename}")
+        raise ToolError(f"Файл не найден: {filename}")
     if not core.IMAGE_AVAILABLE:
-        raise RuntimeError("Нужен Pillow: pip install Pillow")
+        raise ToolError("Нужен Pillow: pip install Pillow")
     side = min(max(int(max_size), 64), 4096)
-    with core.Image.open(path) as img:
+    try:
+        img = core._open_image(path)  # с поворотом по EXIF
+    except Exception as e:
+        raise ToolError(f"Не удалось открыть изображение {path.name}: {e}") from e
+    with img:
         img.thumbnail((side, side))
         buf = io.BytesIO()
         if img.mode in ("RGBA", "LA", "P"):
@@ -141,9 +150,9 @@ def image_view(filename: str, max_size: int = 1568) -> Image:
 
 def main():
     if ARGS.http:
-        try:  # SDK 2.x: параметры передаются в run()
+        if _SDK_V2:  # SDK 2.x: параметры передаются в run()
             server.run("streamable-http", host="127.0.0.1", port=ARGS.http)
-        except TypeError:  # SDK 1.x: параметры в settings
+        else:  # SDK 1.x: параметры в settings
             server.settings.host, server.settings.port = "127.0.0.1", ARGS.http
             server.run("streamable-http")
     else:
