@@ -32,6 +32,8 @@ import socket
 import locale
 import tempfile
 import threading
+import contextvars
+import time
 import atexit
 import ipaddress
 import http.client
@@ -101,7 +103,7 @@ def __getattr__(name):
 # --- Безопасность: ограничения для bash ---
 BASH_BLOCKED_PATTERNS = [
     r"\brm\s+-rf\s+/",           # rm -rf /
-    r"\brm\s+.*\.\.",            # rm с path traversal (..)
+    r"\brm\s+[^;&|\n]*\.\.",      # rm с path traversal (..) — в аргументах ЭТОЙ команды
     r"\bmkfs\b",                 # форматирование дисков
     r"\bdd\s+if=",               # запись в устройства
     r":(){.*};:",                # fork bomb
@@ -110,18 +112,17 @@ BASH_BLOCKED_PATTERNS = [
     r"\bsudo\b",                 # sudo
     r"\bchmod\s+777\s+/",        # chmod 777 /
     r">\s*/etc/",                # перезапись системных файлов
-    r">\s*/dev/",                # запись в устройства
+    r">\s*/dev/(?!null\b)",      # запись в устройства (2>/dev/null — можно)
     r">\s*/sys/",                # запись в /sys
     r">\s*/proc/",               # запись в /proc
-    r"\bshutdown\b",             # выключение системы
-    r"\breboot\b",               # перезагрузка
-    r"\bhalt\b",                 # остановка
-    r"\bpoweroff\b",             # выключение
+    # выключение/перезагрузка — только в позиции команды («--mode halt» — можно)
+    r"(?:^|[;&|(`\n]|\$\(|/[ck]\s)\s*(?:(?:sudo|exec|nohup|nice|env|xargs|start|call)\s+)*"
+    r"(?:shutdown|reboot|halt|poweroff)\b",
     r"\bkill\s+-9\s+1\b",        # kill PID 1
     r"\biptables\b",             # манипуляция фаерволом
     r"\bpasswd\b",               # смена пароля
     r"\buseradd\b|\buserdel\b",  # управление пользователями
-    r"\bchown\b.*\/",            # смена владельца системных путей
+    r"\bchown\b[^;&|\n]*\s['\"]?/",  # смена владельца абсолютных (системных) путей
     r"\bsystemctl\b",            # управление сервисами
     r"\bservice\b.*\b(start|stop|restart)\b",  # управление сервисами
     r"\|\s*(?:ba|z|da)?sh\b",    # передача данных в shell (… | sh)
@@ -129,7 +130,8 @@ BASH_BLOCKED_PATTERNS = [
     r"\bbase64\s+(?:-d|--decode)\b",  # декодирование скрытых команд
     # Windows (cmd.exe)
     r"\b(?:rd|rmdir)\s+/s\b",    # рекурсивное удаление каталогов
-    r"\bdel\s+.*/[sq]\b",        # массовое удаление файлов
+    r"\bdel\s+[^&|\n]*/s\b",     # массовое (рекурсивное) удаление файлов
+    r"\b(?:del|erase)\s+[^&|\n]*\*",  # удаление по маске (del *.*, del /q *)
     r"\bformat\s+[a-z]:",        # форматирование диска
     r"\bdiskpart\b",
     r"\breg\s+delete\b",
@@ -144,6 +146,8 @@ LLM_MAX_RETRIES = 2
 # Максимальный размер чанка document_analyze_full (и «короткого» документа,
 # который возвращается целиком)
 _MAX_CHUNK_CHARS = 20000
+# Максимум map-вызовов LLM в document_analyze_full (≈ 1,2 млн символов текста)
+_MAX_MAP_CALLS = 60
 _SHELL_DESC = ("cmd.exe (Windows) — используй синтаксис cmd (dir, type, copy), НЕ bash"
                if _IS_WINDOWS else "/bin/sh (POSIX shell)")
 # ВНИМАНИЕ: это мягкий фильтр (blocklist), а НЕ песочница. Он отсекает очевидные
@@ -171,11 +175,13 @@ PYTHON_BLOCKED_ATTRS = {
     "popen", "execv", "execve", "execl", "execle", "execlp",
     "execlpe", "execvp", "execvpe", "spawnl", "spawnle", "spawnlp",
     "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe", "posix_spawn",
-    "posix_spawnp", "fork", "forkpty", "kill", "rmtree", "import_module",
+    "posix_spawnp", "fork", "forkpty", "rmtree", "import_module",
     "__builtins__", "__globals__", "__subclasses__", "__code__",
 }
 # Атрибуты, запрещённые только у модулей os/posix/nt (platform.system() — можно)
-PYTHON_BLOCKED_OS_ONLY_ATTRS = {"system", "remove", "unlink", "rmdir", "removedirs"}
+# (proc.kill() у произвольного объекта — можно; os.kill / os.killpg — нет)
+PYTHON_BLOCKED_OS_ONLY_ATTRS = {"system", "remove", "unlink", "rmdir", "removedirs",
+                                "kill", "killpg"}
 # Имена из os, которые нельзя импортировать через from os import ...
 PYTHON_BLOCKED_OS_NAMES = PYTHON_BLOCKED_ATTRS | PYTHON_BLOCKED_OS_ONLY_ATTRS
 
@@ -467,6 +473,18 @@ def _normalize_url(url: str) -> str:
     return url
 
 
+# Флаг отмены текущего хода run_agent_stream. Задаётся в фоновом потоке графа;
+# LangGraph копирует контекст в потоки инструментов, поэтому долгие инструменты
+# (document_analyze_full) видят стоп и прекращают вызовы API.
+_current_cancel: "contextvars.ContextVar[Optional[threading.Event]]" = \
+    contextvars.ContextVar("claude_agent_cancel", default=None)
+
+
+def _stream_cancelled() -> bool:
+    ev = _current_cancel.get()
+    return ev is not None and ev.is_set()
+
+
 # Глобальный экземпляр LLM — используется инструментом document_analyze_full
 _llm_instance = None
 # Параметры подключения текущего агента (для image_analyze)
@@ -502,27 +520,43 @@ def _check_python_safety(code: str) -> Optional[str]:
 
     # Имена, под которыми доступен модуль os (import os as o → «o»)
     os_names = {"os", "posix", "nt"}
-    # Строковые константы, присвоенные переменным (для open(p, mode) с mode-переменной)
+    # Строковые константы, присвоенные переменным (для open(p, mode) с mode-переменной):
+    # имя → [(строка, верхний уровень модуля?, [константы]), ...]
     str_assigns: Dict[str, list] = {}
+    top_level = {id(n) for n in tree.body}
+    # Узлы внутри функций/lambda: выполняются позже, «последнее присваивание» неизвестно
+    in_func = {id(m) for n in ast.walk(tree)
+               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+               for m in ast.walk(n)}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name in ("os", "posix", "nt"):
                     os_names.add(alias.asname or alias.name)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             values = []
             if node.value is not None:
                 values = [n.value for n in ast.walk(node.value)
                           if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+            # += / присваивание внутри if/for/функции — порядок выполнения не известен
+            simple = id(node) in top_level and not isinstance(node, ast.AugAssign)
             for t in targets:
                 if isinstance(t, ast.Name):
-                    str_assigns.setdefault(t.id, []).extend(values)
+                    str_assigns.setdefault(t.id, []).append(
+                        (getattr(node, "lineno", 0), simple, values))
 
     def _write_mode(mode_node) -> Optional[str]:
         """Строка режима записи, если её видно в выражении режима; иначе None."""
         if isinstance(mode_node, ast.Name):
-            consts = str_assigns.get(mode_node.id, [])
+            recs = str_assigns.get(mode_node.id, [])
+            before = [r for r in recs if r[0] < getattr(mode_node, "lineno", 0)]
+            if before and all(r[1] for r in recs) and id(mode_node) not in in_func:
+                # Только простые присваивания верхнего уровня: действует последнее
+                # перед вызовом (mode = "w" … mode = "r"; open(p, mode) — чтение)
+                consts = max(before, key=lambda r: r[0])[2]
+            else:
+                consts = [c for r in recs for c in r[2]]
         else:
             consts = [n.value for n in ast.walk(mode_node)
                       if isinstance(n, ast.Constant) and isinstance(n.value, str)]
@@ -538,6 +572,9 @@ def _check_python_safety(code: str) -> Optional[str]:
                     return f"⛔ Запрещённый модуль: {alias.name}"
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
+            if mod == "importlib" and node.level == 0 and node.names and all(
+                    f"importlib.{a.name}" in PYTHON_ALLOWED_SUBMODULES for a in node.names):
+                continue  # from importlib import metadata / resources
             if _blocked_module(mod):
                 return f"⛔ Запрещённый модуль: {mod}"
             if mod in ("os", "posix", "nt", "shutil", "builtins"):
@@ -636,21 +673,81 @@ def bash_execute(command: str) -> str:
     if safety_error:
         return safety_error
 
+    enc = _shell_encoding()
     try:
-        result = subprocess.run(
-            command, shell=True, capture_output=True, text=True,
-            encoding=_shell_encoding(), errors="replace",
-            timeout=30, cwd=str(ot.WORK_DIR)
-        )
-        return _format_run_output(result.stdout, result.stderr, result.returncode,
+        out, err, code = _run_process(command, shell=True, timeout=30,
+                                      cwd=str(ot.WORK_DIR), encoding=enc)
+        return _format_run_output(out, err, code,
                                   "STDOUT", "STDERR") or "Выполнено (нет вывода)"
     except subprocess.TimeoutExpired as e:
         partial = _format_run_output(e.stdout, e.stderr, None, "STDOUT", "STDERR",
-                                     encoding=_shell_encoding())
+                                     encoding=enc)
         return "⛔ Команда превысила таймаут (30 сек)" + \
             (f"\nЧастичный вывод:\n{partial}" if partial else "")
     except Exception as e:
         return f"Ошибка: {e}"
+
+
+def _kill_process_tree(proc: "subprocess.Popen") -> None:
+    """Убить процесс ВМЕСТЕ с потомками. Иначе после таймаута остаются осиротевшие
+    процессы (sleep, сервер...), а на Windows communicate() ждёт, пока потомок,
+    держащий pipe, не завершится сам (таймаут фактически не работает)."""
+    if _IS_WINDOWS:
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            pass
+    else:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # start_new_session: pgid == pid
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_process(args, *, shell: bool, timeout: float, cwd: str,
+                 encoding: str = "utf-8", env: Optional[dict] = None):
+    """subprocess.run(capture_output, timeout), но процесс запускается в своей группе
+    и по таймауту убивается всё дерево. Возвращает (stdout, stderr, returncode) —
+    строки; при таймауте — subprocess.TimeoutExpired с частичным выводом (bytes)."""
+    kwargs: Dict[str, Any] = {}
+    if _IS_WINDOWS:
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(args, shell=shell, cwd=cwd, env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, **kwargs)
+
+    def _dec(b) -> str:
+        if not b:
+            return ""
+        return b.decode(encoding, errors="replace").replace("\r\n", "\n")
+
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            out, err = None, None  # pipe держит процесс вне дерева — бросаем вывод
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        raise subprocess.TimeoutExpired(args, timeout, output=out, stderr=err)
+    except BaseException:
+        _kill_process_tree(proc)
+        raise
+    return _dec(out), _dec(err), proc.returncode
 
 
 if _IS_WINDOWS:
@@ -739,16 +836,15 @@ def python_execute(code: str) -> str:
             f.write(code)
             script = Path(f.name)
 
-        result = subprocess.run(
-            [interpreter, str(script)],
-            capture_output=True, text=True, timeout=30, cwd=str(ot.WORK_DIR),
-            encoding="utf-8", errors="replace",
+        out, err, code = _run_process(
+            [interpreter, str(script)], shell=False, timeout=30,
+            cwd=str(ot.WORK_DIR), encoding="utf-8",
             # иначе на Windows print() кириллицы/эмодзи падает в cp1251-консоли;
             # MPLBACKEND=Agg — plt.show() не открывает окно и не блокирует процесс
             env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1",
                  "MPLBACKEND": "Agg"},
         )
-        return _format_run_output(result.stdout, result.stderr, result.returncode,
+        return _format_run_output(out, err, code,
                                   "Вывод", "Ошибки") or "Выполнено (нет вывода)"
 
     except subprocess.TimeoutExpired as e:
@@ -956,15 +1052,22 @@ def _get_browser_unlocked():
         return None
 
 
-def _close_browser():
+def _close_browser(lock_timeout: float = 2.0):
+    """Закрыть браузер. Не ждёт дольше lock_timeout инструмент, который держит
+    _browser_lock (загрузка страницы / зависший chromedriver), иначе atexit
+    блокирует выход из приложения; quit() в этом случае прерывает его операцию."""
     global _browser_driver
-    with _browser_lock:
-        if _browser_driver:
+    acquired = _browser_lock.acquire(timeout=lock_timeout)
+    try:
+        driver, _browser_driver = _browser_driver, None
+        if driver:
             try:
-                _browser_driver.quit()
+                driver.quit()
             except Exception:
                 pass
-            _browser_driver = None
+    finally:
+        if acquired:
+            _browser_lock.release()
 
 
 def _browser_unsafe_page(driver) -> Optional[str]:
@@ -1253,11 +1356,19 @@ def document_analyze_full(filename: str, task: str, chunk_size: int = 3000) -> s
     chunks = _chunk_text(text, chunk_size=chunk_size, overlap=overlap)
     n = len(chunks)
 
-    # Ограничение: не более 30 чанков во избежание зависания
+    # Стремимся к ≤ 30 чанкам (укрупняем), но не крупнее _MAX_CHUNK_CHARS — иначе
+    # один map-вызов может не поместиться в контекст модели
     if n > 30:
-        bigger = chunk_size * n // 30
-        chunks = _chunk_text(text, chunk_size=bigger, overlap=bigger // 10)
-        n = len(chunks)
+        bigger = min(chunk_size * n // 30, _MAX_CHUNK_CHARS)
+        if bigger > chunk_size:
+            overlap = min(bigger // 10, bigger // 4)
+            chunks = _chunk_text(text, chunk_size=bigger, overlap=overlap)
+            n = len(chunks)
+    if n > _MAX_MAP_CALLS:
+        return (f"⚠️ Документ «{fname}» слишком большой для полного анализа: "
+                f"{total_chars:,} символов (> {_MAX_MAP_CALLS} частей по "
+                f"{_MAX_CHUNK_CHARS:,}). Используй document_read_part для чтения "
+                f"по частям или анализируй нужный фрагмент (страницы/лист).")
 
     logger.info(f"document_analyze_full: {fname}, {total_chars:,} символов → {n} чанков")
 
@@ -1276,6 +1387,8 @@ def document_analyze_full(filename: str, task: str, chunk_size: int = 3000) -> s
     # 3. MAP — анализируем каждый чанк независимо, кратко
     partial_results = []
     for i, chunk in enumerate(chunks):
+        if _stream_cancelled():  # пользователь остановил ход — не тратим вызовы API
+            return f"⛔ Анализ «{fname}» прерван (остановка) после {i} из {n} частей."
         map_prompt = (
             f"Ты анализируешь ЧАСТЬ {i + 1} из {n} документа «{fname}».\n"
             f"Задача: {task}\n\n"
@@ -1326,6 +1439,8 @@ def document_analyze_full(filename: str, task: str, chunk_size: int = 3000) -> s
     try:
         level = [_clip(x) for x in relevant]
         while sum(len(x) for x in level) > _REDUCE_BUDGET_CHARS and len(level) > 1:
+            if _stream_cancelled():
+                return f"⛔ Анализ «{fname}» прерван (остановка) на этапе синтеза."
             groups, cur, size = [], [], 0
             for item in level:
                 if cur and size + len(item) > _REDUCE_BUDGET_CHARS:
@@ -1335,6 +1450,8 @@ def document_analyze_full(filename: str, task: str, chunk_size: int = 3000) -> s
                 groups.append(cur)
             level = [_clip(f"[Сводка {k + 1}]\n{_reduce(g, final=False)}")
                      for k, g in enumerate(groups)]
+        if _stream_cancelled():
+            return f"⛔ Анализ «{fname}» прерван (остановка) на этапе синтеза."
         final_text = _reduce(level, final=True)
         return (
             f"📄 Полный анализ: {fname}\n"
@@ -1547,8 +1664,71 @@ def _content_text(content) -> str:
     return ""
 
 
+# thread_id → фоновый поток хода. Поток регистрируется ДО запуска (резерв: ident is None),
+# поэтому проверка «занят ли thread_id» и регистрация атомарны под _active_streams_lock.
 _active_streams: Dict[str, threading.Thread] = {}
 _active_streams_lock = threading.Lock()
+# Как часто on_activity вызывается, пока выполняется инструмент (событий нет)
+ACTIVITY_INTERVAL = 5.0
+
+
+def _thread_busy(t: Optional[threading.Thread]) -> bool:
+    """Ход занят: поток работает или зарезервирован (создан, ещё не запущен)."""
+    return t is not None and (t.is_alive() or t.ident is None)
+
+
+def _thread_id_of(config_or_thread_id) -> Optional[str]:
+    if isinstance(config_or_thread_id, str):
+        return config_or_thread_id or None
+    if isinstance(config_or_thread_id, dict):
+        tid = (config_or_thread_id.get("configurable") or {}).get("thread_id")
+        return str(tid) if tid else None
+    return None
+
+
+def delete_thread(agent, config_or_thread_id) -> bool:
+    """Удалить поток памяти (все его checkpoint'ы) из checkpointer агента —
+    MemorySaver хранит полную копию истории на каждом шаге и сам ничего не удаляет.
+
+    Можно вызывать с None / неизвестным thread_id (ничего не делает) и пока ход
+    этого потока ещё дорабатывает в фоне (например, после стопа): тогда удаление
+    откладывается до его завершения (фоновый поток-сборщик).
+    Возвращает True, если поток удалён сразу; False — отложено или нечего удалять."""
+    tid = _thread_id_of(config_or_thread_id)
+    checkpointer = getattr(agent, "checkpointer", None) if agent is not None else None
+    if not tid or not checkpointer or not hasattr(checkpointer, "delete_thread"):
+        return False
+
+    def _try_delete() -> Optional[bool]:
+        """True — удалён, None — ход ещё идёт."""
+        with _active_streams_lock:
+            if _thread_busy(_active_streams.get(tid)):
+                return None
+            _active_streams.pop(tid, None)
+            try:
+                checkpointer.delete_thread(tid)
+            except Exception as e:
+                logger.warning(f"Не удалось удалить поток памяти {tid}: {e}")
+                return False
+            return True
+
+    res = _try_delete()
+    if res is not None:
+        return bool(res)
+
+    def _deferred():
+        while True:
+            with _active_streams_lock:
+                t = _active_streams.get(tid)
+            if t is not None and t.ident is not None:
+                t.join(1.0)
+            else:
+                time.sleep(0.2)
+            if _try_delete() is not None:
+                return
+
+    threading.Thread(target=_deferred, name="agent-thread-gc", daemon=True).start()
+    return False
 
 
 def _repair_dangling_tool_calls(agent, config: Dict[str, Any]) -> None:
@@ -1595,8 +1775,20 @@ def run_agent_stream(
     session_config: Optional[Dict[str, Any]] = None,
     on_token=None,
     stop_event=None,
+    on_activity=None,
 ) -> Dict[str, Any]:
-    """Потоковый запрос к агенту. on_token(str) вызывается для каждого чанка."""
+    """Потоковый запрос к агенту. on_token(str) вызывается для каждого чанка текста.
+
+    on_activity() (необязательно) — сигнал «агент жив» для сторожевого таймера
+    бездействия: вызывается из ВЫЗЫВАЮЩЕГО потока на каждое полученное событие
+    (включая вызовы инструментов и их результаты) и каждые ACTIVITY_INTERVAL секунд,
+    пока выполняется инструмент (тогда событий нет).
+
+    Возвращает {"output", "stopped", "error"}. Если предыдущий ход в этом же
+    thread_id ещё выполняется, ждём его (стоп учитывается) не дольше LLM_TIMEOUT;
+    по истечении НЕ запускаем параллельный ход над тем же checkpoint, а возвращаем
+    {"output": "Нет ответа", "stopped": True, "error": "<причина>"}.
+    Ошибка модели/графа до первого токена пробрасывается исключением (как раньше)."""
     config = session_config or make_session_config()
     logger.info(f"Стрим запрос: {query[:100]}...")
 
@@ -1610,12 +1802,13 @@ def run_agent_stream(
     # Граф выполняется в фоновом потоке: закрытие генератора LangGraph ждёт
     # завершения текущего узла (ответа модели / инструмента), поэтому прямой break
     # не останавливал бы генерацию. Здесь стоп срабатывает сразу, а фоновый поток
-    # прекращает работу на ближайшем событии. on_token вызывается только из
-    # вызывающего потока и только до возврата из функции.
+    # прекращает работу на ближайшем событии. on_token/on_activity вызываются только
+    # из вызывающего потока и только до возврата из функции.
     events: "queue.Queue" = queue.Queue()
     cancelled = threading.Event()
 
     def _worker():
+        _current_cancel.set(cancelled)  # видят инструменты (document_analyze_full)
         gen = None
         try:
             gen = agent.stream(
@@ -1637,26 +1830,59 @@ def run_agent_stream(
                     pass
             events.put(("done", None))
 
+    def _ping():
+        if on_activity is not None:
+            try:
+                on_activity()
+            except Exception as e:  # сбой колбэка GUI не должен ронять ход
+                logger.debug(f"on_activity: {e}")
+
     # Остановленный ранее ход в ЭТОМ ЖЕ потоке памяти может ещё дорабатывать в фоне
     # (GUI после стопа начинает новый thread_id, но для прочих вызовов не допускаем
-    # двух параллельных ходов над одним checkpoint)
+    # двух параллельных ходов над одним checkpoint). Проверка и регистрация — атомарно.
     thread_key = str((config.get("configurable") or {}).get("thread_id", ""))
-    with _active_streams_lock:
-        prev = _active_streams.get(thread_key)
-    if prev is not None and prev.is_alive():
-        logger.info("Ожидаем завершения предыдущего (остановленного) хода этого потока")
-        prev.join(timeout=LLM_TIMEOUT)
-    _repair_dangling_tool_calls(agent, config)
-
     worker = threading.Thread(target=_worker, name="agent-stream", daemon=True)
-    with _active_streams_lock:
-        for k in [k for k, t in _active_streams.items() if not t.is_alive()]:
-            del _active_streams[k]
-        _active_streams[thread_key] = worker
-    worker.start()
+    deadline = time.monotonic() + LLM_TIMEOUT
+    logged_wait = False
+    while True:
+        with _active_streams_lock:
+            prev = _active_streams.get(thread_key)
+            if not _thread_busy(prev):
+                for k in [k for k, t in _active_streams.items() if not _thread_busy(t)]:
+                    del _active_streams[k]
+                _active_streams[thread_key] = worker  # резерв (ещё не запущен)
+                break
+        if not logged_wait:
+            logger.info("Ожидаем завершения предыдущего (остановленного) хода этого потока")
+            logged_wait = True
+        if stop_event is not None and stop_event.is_set():
+            return {"output": "Нет ответа", "stopped": True, "error": None}
+        if time.monotonic() >= deadline:
+            msg = ("Предыдущий ход в этом потоке памяти ещё выполняется "
+                   f"(> {LLM_TIMEOUT} с) — новый запрос не запущен, повторите позже "
+                   "или начните новый поток")
+            logger.warning(msg)
+            return {"output": "Нет ответа", "stopped": True, "error": msg}
+        if prev.ident is None:
+            time.sleep(0.05)  # зарезервирован, вот-вот стартует
+        else:
+            prev.join(0.2)
+
+    try:
+        _repair_dangling_tool_calls(agent, config)
+        worker.start()
+    except BaseException:
+        with _active_streams_lock:  # снимаем резерв, иначе поток «занят» навсегда
+            if _active_streams.get(thread_key) is worker:
+                del _active_streams[thread_key]
+        raise
+
+    # Идёт ли сейчас выполнение инструментов (для периодического on_activity)
+    tool_state = {"in_tools": False, "tool_msg_id": None}
 
     def _iter_events():
         nonlocal stopped
+        last_ping = time.monotonic()
         while True:
             if stop_event is not None and stop_event.is_set():
                 logger.info("Стрим остановлен")
@@ -1665,7 +1891,13 @@ def run_agent_stream(
             try:
                 kind, payload = events.get(timeout=0.1)
             except queue.Empty:
+                if tool_state["in_tools"] and worker.is_alive() and \
+                        time.monotonic() - last_ping >= ACTIVITY_INTERVAL:
+                    _ping()
+                    last_ping = time.monotonic()
                 continue
+            _ping()
+            last_ping = time.monotonic()
             if kind == "done":
                 return
             if kind == "error":
@@ -1684,12 +1916,16 @@ def run_agent_stream(
             node = (meta or {}).get("langgraph_node")
             if node is not None and node not in ("model", "agent"):
                 continue
+            msg_id = getattr(msg, "id", None)
+            if getattr(msg, "tool_call_chunks", None) or getattr(msg, "tool_calls", None):
+                tool_state.update(in_tools=True, tool_msg_id=msg_id)
+            elif msg_id != tool_state["tool_msg_id"]:
+                tool_state["in_tools"] = False  # пошёл следующий ответ модели
             text = _content_text(getattr(msg, "content", ""))
             if not text:
                 continue
             # Новое сообщение модели (например, после вызова инструмента) —
             # отделяем от предыдущего текста, чтобы не склеивались предложения
-            msg_id = getattr(msg, "id", None)
             if msg_id and last_msg_id and msg_id != last_msg_id \
                     and full_answer and not full_answer.endswith("\n"):
                 text = "\n\n" + text
@@ -1706,7 +1942,8 @@ def run_agent_stream(
         error = str(e)
         stopped = True
     finally:
-        # Фоновый поток завершится на ближайшем событии; ждать его не нужно
+        # Фоновый поток завершится на ближайшем событии; ждать его не нужно.
+        # Инструменты, проверяющие _stream_cancelled(), прекратят работу раньше.
         cancelled.set()
 
     if not full_answer:

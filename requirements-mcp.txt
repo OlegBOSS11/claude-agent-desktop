@@ -1,7 +1,7 @@
 # Office MCP Server — зависимости (LangChain не нужен)
 # pip install -r requirements-mcp.txt
 
-mcp>=1.2.0
+mcp>=1.7.0                 # ToolAnnotations (аннотации инструментов) — с 1.7
 
 # Excel
 openpyxl>=3.1.0

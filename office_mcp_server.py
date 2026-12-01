@@ -15,10 +15,12 @@ DeepSeek Harness через MCP-плагин и т.д.) инструменты �
 
 Зависимости: pip install -r requirements-mcp.txt  (LangChain не нужен)
 
-Чтение файлов: принимается полный путь или имя файла в папке вывода.
-Запись: новые файлы создаются ТОЛЬКО в папке вывода (--output-dir);
-инструменты правки Excel меняют файл на месте, только если он в папке вывода;
-файл в другом месте не трогается — правки сохраняются в его копию.
+Чтение файлов: принимается полный путь или имя файла в папке вывода / рабочей папке.
+Запись: новые файлы создаются ТОЛЬКО в папке вывода (--output-dir); существующие
+файлы не перезаписываются — новый получает свободное имя (указано в ответе).
+Инструменты правки Excel меняют файл на месте, только если он в папке вывода или
+рабочей папке (--work-dir); файл в другом месте не трогается — правки сохраняются
+в его копию в папке вывода.
 
 Агентские инструменты (bash, python, веб-поиск, браузер) намеренно НЕ
 экспортируются — у MCP-клиентов есть свои, с их собственной системой разрешений.
@@ -66,15 +68,17 @@ except ImportError:
     from mcp.server.fastmcp.exceptions import ToolError
     _SDK_V2 = False
 from mcp.types import ToolAnnotations
+import anyio
 
 
 def _annotations(read_only: bool, destructive: bool = False) -> ToolAnnotations:
-    try:  # SDK 2.x
+    # Выбор по версии SDK, а не try/except: SDK 1.x молча игнорирует незнакомые
+    # имена полей (read_only_hint…) — аннотации оказывались пустыми
+    if _SDK_V2:
         return ToolAnnotations(read_only_hint=read_only, destructive_hint=destructive,
                                open_world_hint=False)
-    except Exception:  # SDK 1.x
-        return ToolAnnotations(readOnlyHint=read_only, destructiveHint=destructive,
-                               openWorldHint=False)
+    return ToolAnnotations(readOnlyHint=read_only, destructiveHint=destructive,
+                           openWorldHint=False)
 
 
 INSTRUCTIONS = f"""Инструменты для офисных файлов: Excel, CSV, PDF, Word (DOCX), изображения.
@@ -86,17 +90,18 @@ INSTRUCTIONS = f"""Инструменты для офисных файлов: Ex
 server = _Server(name="office-tools", instructions=INSTRUCTIONS)
 
 
-def _register(tool_obj, read_only: bool, destructive: bool = False):
+def _register(fn, read_only: bool, destructive: bool = False):
     """Регистрирует функцию из office_tools как MCP-инструмент."""
-    fn = tool_obj
+    if _SDK_V2:
+        tool_fn = fn  # SDK 2.x сам выполняет синхронные инструменты в потоках
+    else:
+        # SDK 1.x вызывает синхронные инструменты прямо в цикле событий: долгий
+        # инструмент (большой Excel) блокировал бы все остальные запросы и ping
+        @functools.wraps(fn)
+        async def tool_fn(*args, **kwargs):
+            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
 
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        # Защищаем канал stdio от случайных print() внутри инструментов
-        with contextlib.redirect_stdout(sys.stderr):
-            return fn(*args, **kwargs)
-
-    server.add_tool(wrapper, name=fn.__name__, description=(fn.__doc__ or "").strip(),
+    server.add_tool(tool_fn, name=fn.__name__, description=(fn.__doc__ or "").strip(),
                     annotations=_annotations(read_only, destructive))
 
 
@@ -113,12 +118,11 @@ for t in (core.excel_create, core.excel_from_csv, core.excel_create_pivot,
           core.create_file):
     _register(t, read_only=False)
 
-# --- Изменяют Excel-файл (вне папки вывода — правят копию) ---
+# --- Изменяют Excel-файл (вне папки вывода и рабочей папки — правят копию) ---
 for t in (core.excel_add_formulas, core.excel_style, core.excel_edit_cell):
     _register(t, read_only=False, destructive=True)
 
 
-@server.tool(annotations=_annotations(read_only=True))
 def image_view(filename: str, max_size: int = 1568) -> Image:
     """Показать изображение модели (PNG/JPG/WEBP/BMP/TIFF…), уменьшив до max_size пикселей.
 
@@ -145,8 +149,35 @@ def image_view(filename: str, max_size: int = 1568) -> Image:
         if img.mode in ("RGBA", "LA", "P"):
             img.convert("RGBA").save(buf, format="PNG")
             return Image(data=buf.getvalue(), format="png")
-        img.convert("RGB").save(buf, format="JPEG", quality=90)
+        core._to_8bit(img).convert("RGB").save(buf, format="JPEG", quality=90)
         return Image(data=buf.getvalue(), format="jpeg")
+
+
+_register(image_view, read_only=True)
+
+
+class _StdoutToStderr:
+    """sys.stdout для режима stdio: текст (print и т.п.) уходит в stderr, а .buffer —
+    настоящий stdout. SDK 1.x берёт канал протокола из sys.stdout.buffer, SDK 2.x —
+    из дескриптора 1 (и сам перенаправляет его в stderr), поэтому протокол работает,
+    а случайный вывод инструментов его не портит. Ставится один раз при запуске —
+    без redirect_stdout на каждый вызов (он не потокобезопасен)."""
+
+    def __init__(self, real, err):
+        self._real, self._err = real, err
+        self.buffer = real.buffer
+
+    def write(self, s):
+        return self._err.write(s)
+
+    def flush(self):
+        self._err.flush()
+
+    def fileno(self):
+        return self._err.fileno()  # прямая запись в дескриптор — тоже в stderr
+
+    def __getattr__(self, name):
+        return getattr(self._err, name)
 
 
 def main():
@@ -157,6 +188,7 @@ def main():
             server.settings.host, server.settings.port = "127.0.0.1", ARGS.http
             server.run("streamable-http")
     else:
+        sys.stdout = _StdoutToStderr(sys.stdout, sys.stderr)
         server.run()
 
 
