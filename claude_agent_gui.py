@@ -50,6 +50,8 @@ LANGS = {
         "settings": "Настройки", "save": "Сохранить", "cancel": "Отмена",
         "api_key": "API ключ", "api_hint": "Ключ от ProxyAPI, OpenAI или другого провайдера",
         "model": "Модель", "model_hint": "Выберите или введите название",
+        "vision_model": "Vision-модель (картинки)",
+        "vision_hint": "Модель с поддержкой изображений. Пусто — основная модель",
         "base_url": "Base URL", "url_hint": "Выберите или введите URL",
         "output_dir": "Папка для файлов", "temperature": "Temperature",
         "temp_hint": "0 = точный, 1 = креативный. Авто для reasoning-моделей",
@@ -76,6 +78,8 @@ LANGS = {
         "settings": "Settings", "save": "Save", "cancel": "Cancel",
         "api_key": "API key", "api_hint": "Key from ProxyAPI, OpenAI or other provider",
         "model": "Model", "model_hint": "Select or type model name",
+        "vision_model": "Vision model (images)",
+        "vision_hint": "A model that accepts images. Empty — main model",
         "base_url": "Base URL", "url_hint": "Select or type URL",
         "output_dir": "Output folder", "temperature": "Temperature",
         "temp_hint": "0 = precise, 1 = creative. Auto for reasoning models",
@@ -284,7 +288,16 @@ def open_folder(fp):
 
 # ============ UPDATE SYSTEM ============
 
-GITHUB_RAW = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main"
+GITHUB_RELEASES = f"https://github.com/{GITHUB_REPO}/releases/latest"
+
+
+def _version_tuple(v: str):
+    """'v9.0.1' → (9, 0, 1); нечисловые части игнорируются."""
+    nums = [int(x) for x in re.findall(r"\d+", v or "")]
+    while nums and nums[-1] == 0:
+        nums.pop()  # 9.0 == 9.0.0
+    return tuple(nums)
+
 
 def check_for_updates(callback=None):
     """Проверить наличие обновлений на GitHub Releases."""
@@ -299,7 +312,7 @@ def check_for_updates(callback=None):
         latest = data.get("tag_name", "").lstrip("v")
         current = APP_VERSION
 
-        if latest and latest != current:
+        if latest and _version_tuple(latest) > _version_tuple(current):
             if callback:
                 callback({
                     "available": True,
@@ -316,38 +329,9 @@ def check_for_updates(callback=None):
             callback({"available": False, "current": APP_VERSION, "error": True})
 
 
-def auto_update(on_done=None):
-    """Скачать обновлённые .py файлы из GitHub и перезапустить."""
-    files_to_update = ["claude_agent_gui.py", "claude_agent_v3.py", "requirements.txt"]
-    updated = []
-    try:
-        for fname in files_to_update:
-            url = f"{GITHUB_RAW}/{fname}"
-            req = urllib.request.Request(url, headers={
-                "User-Agent": f"ClaudeAgent/{APP_VERSION}",
-                "Cache-Control": "no-cache"
-            })
-            try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    new_content = resp.read()
-
-                target = APP_DIR / fname
-                # Бэкап
-                if target.exists():
-                    backup = APP_DIR / f"{fname}.bak"
-                    shutil.copy2(target, backup)
-
-                target.write_bytes(new_content)
-                updated.append(fname)
-            except Exception as e:
-                print(f"Ошибка обновления {fname}: {e}")
-
-        if on_done:
-            on_done(updated)
-
-    except Exception as e:
-        if on_done:
-            on_done([])
+# Автоматическая загрузка и запуск кода из репозитория удалена: она скачивала
+# .py из ветки main без проверки подписи и выполняла их (риск подмены кода),
+# и не работала в собранном .exe. Теперь баннер открывает страницу релиза.
 
 
 # ============ SETTINGS WINDOW ============
@@ -401,6 +385,13 @@ class SettingsWindow(ctk.CTkToplevel):
         self._lbl(T("model")); self._hint(T("model_hint"))
         self.model_var = ctk.StringVar(value=self.settings.get("model", PRESET_MODELS[-1]))
         ctk.CTkComboBox(f, variable=self.model_var, values=all_models(self.settings),
+            height=38, corner_radius=10, fg_color=C["bg_input"], border_color=C["border"],
+            button_color=C["accent"], button_hover_color=C["accent_h"]).pack(fill="x", padx=P, pady=(0, 8))
+
+        # Vision model (для анализа картинок; пусто = основная модель)
+        self._lbl(T("vision_model")); self._hint(T("vision_hint"))
+        self.vision_var = ctk.StringVar(value=self.settings.get("vision_model", ""))
+        ctk.CTkComboBox(f, variable=self.vision_var, values=[""] + all_models(self.settings),
             height=38, corner_radius=10, fg_color=C["bg_input"], border_color=C["border"],
             button_color=C["accent"], button_hover_color=C["accent_h"]).pack(fill="x", padx=P, pady=(0, 8))
 
@@ -522,6 +513,7 @@ class SettingsWindow(ctk.CTkToplevel):
         if url and url not in PRESET_URLS and url not in cu: cu.append(url)
         self.settings.update({
             "api_key": key, "model": model, "base_url": url,
+            "vision_model": self.vision_var.get().strip(),
             "custom_models": cm, "custom_urls": cu,
             "theme": self.theme_var.get(), "bubble_color": self.bubble_var.get(),
             "font_size": int(self.font_val.get()),
@@ -555,6 +547,7 @@ class ChatApp(_DnDBase):
 
         self.agent = None; self.session_config = None
         self.is_processing = False
+        self._seed_history = False  # передать агенту краткую историю при следующем запросе
         self.attached_files: List[Path] = []
         self._thinking_frame = None
         self.chat_id = uuid.uuid4().hex[:12]
@@ -829,38 +822,13 @@ class ChatApp(_DnDBase):
         self._update_btn.pack(side="right", padx=(0, 6), pady=4)
 
         ctk.CTkButton(self._update_banner, text="✕", width=24, height=24, corner_radius=4,
-            fg_color="transparent", hover_color="#FFFFFF33", text_color="#FFF",
+            fg_color="transparent", hover_color=C["accent_h"], text_color="#FFF",
             font=self._f(-4), command=self._update_banner.destroy).pack(side="right", padx=2, pady=4)
 
     def _do_update(self, version):
-        """Скачать обновление и перезапустить."""
-        self._update_btn.configure(state="disabled", text="⏳...")
-        self._update_label.configure(text="⏳ Обновление...")
-
-        def _run():
-            auto_update(on_done=lambda files: self.after(0, self._on_update_done, files, version))
-
-        threading.Thread(target=_run, daemon=True).start()
-
-    def _on_update_done(self, updated_files, version):
-        """Обновление завершено — перезапустить приложение."""
-        if updated_files:
-            self._update_label.configure(text=f"✓ Обновлено: {', '.join(updated_files)}")
-            self._update_btn.configure(text="🔄 Перезапуск", state="normal",
-                command=self._restart_app)
-            # Автоперезапуск через 2 сек
-            self.after(2000, self._restart_app)
-        else:
-            self._update_label.configure(text="⚠️ Ошибка обновления")
-            self._update_btn.configure(text="✕", state="normal",
-                command=self._update_banner.destroy)
-
-    def _restart_app(self):
-        """Перезапустить приложение."""
-        python = sys.executable
-        script = str(APP_DIR / "claude_agent_gui.py")
-        self.destroy()
-        os.execl(python, python, script)
+        """Открыть страницу релиза — пользователь скачивает обновление сам."""
+        import webbrowser
+        webbrowser.open(GITHUB_RELEASES)
 
     def _auto_grow_input(self, event=None):
         """Автоувеличение поля ввода (до 8 строк), без скроллбара."""
@@ -973,6 +941,7 @@ class ChatApp(_DnDBase):
             bf.bind("<Button-1>", lambda e, c=cid: self._load_chat(c))
 
     def _load_chat(self, cid):
+        if self._busy_notice(): return
         data = hist.load_chat(cid)
         if not data: return
         self.chat_id = cid; self.chat_title = data.get("title","Чат")
@@ -983,14 +952,13 @@ class ChatApp(_DnDBase):
             fl = [Path(f) for f in m.get("files",[])] if m.get("files") else None
             if s in ("user","bot"): self._add_msg_w(t, s, files=fl)
             else: self._sys_msg(t)
-        if self.agent:
-            try:
-                from claude_agent_v3 import make_session_config
-                self.session_config = make_session_config(f"gui_{cid[:8]}")
-            except ImportError: pass
+        # Память агента не хранится на диске: начинаем новый поток и при первом
+        # запросе передаём агенту краткую историю загруженного чата
+        self._new_thread()
         self._refresh_sidebar()
 
     def _delete_chat(self, cid):
+        if cid == self.chat_id and self._busy_notice(): return
         hist.delete_chat(cid)
         if cid == self.chat_id: self._new_chat()
         else: self._refresh_sidebar()
@@ -1205,18 +1173,18 @@ class ChatApp(_DnDBase):
 
         if sender == "bot":
             def _retry():
-                if len(self.chat_messages) >= 2:
-                    last_user = None
-                    for m in reversed(self.chat_messages):
-                        if m.get("sender") == "user":
-                            last_user = m.get("text", ""); break
-                    if last_user and not self.is_processing:
-                        self.is_processing = True
-                        self._stop_event = threading.Event()
-                        self.send_btn.configure(text="■", fg_color=C["err"],
-                            hover_color="#B91C1C", command=self._stop_gen)
-                        self._show_streaming_bubble()
-                        threading.Thread(target=self._process_stream, args=(last_user,), daemon=True).start()
+                if self._busy_notice():
+                    return
+                idx = next((i for i in range(len(self.chat_messages) - 1, -1, -1)
+                            if self.chat_messages[i].get("sender") == "user"), None)
+                if idx is None:
+                    return
+                m = self.chat_messages[idx]
+                # Новый поток с историей ДО этого вопроса — чтобы агент не видел
+                # вопрос и прошлый ответ дважды
+                self._new_thread()
+                self._start_request(m.get("agent_text") or m.get("text", ""),
+                                    self.chat_messages[:idx])
 
             _make_action(actions, "🔄", "Повторить", _retry)
             self._detect_files(bubble, text)
@@ -1270,10 +1238,15 @@ class ChatApp(_DnDBase):
                 r'(?:создан[:\s]+)(\S+\.\w{2,5})', r'(?:сохранён[:\s]+)(\S+\.\w{2,5})']
         found = set()
         for p in pats:
-            for m in re.finditer(p, text, re.IGNORECASE): found.add(m.group(1).strip('",;:)'))
+            for m in re.finditer(p, text, re.IGNORECASE):
+                found.add(m.group(1).strip('",;:)`*_\'«»'))
+        out_res = out.resolve()
         for fn in found:
-            fp = out / fn
-            if fp.exists(): self._file_chip(bubble, fp)
+            # Только файлы внутри папки outputs: имя из текста модели не может
+            # указать на произвольный файл (абсолютный путь, ../)
+            fp = (out / Path(fn.replace("\\", "/")).name).resolve()
+            if fp.parent == out_res and fp.is_file():
+                self._file_chip(bubble, fp)
 
     def _add_file_link(self, fp):
         outer = ctk.CTkFrame(self.chat_scroll, fg_color="transparent")
@@ -1355,7 +1328,15 @@ class ChatApp(_DnDBase):
             try:
                 # Файл уже в папке outputs — копировать не нужно
                 if not (dest.exists() and fp.resolve() == dest.resolve()):
-                    shutil.copy2(fp, dest)
+                    # Не перезаписываем другой файл с тем же именем
+                    # (тот же самый файл, прикреплённый повторно, используем как есть)
+                    import filecmp
+                    n = 1
+                    while (dest.exists() and not filecmp.cmp(fp, dest, shallow=False)) \
+                            or dest in dest_paths:
+                        dest = out / f"{fp.stem}_{n}{fp.suffix}"; n += 1
+                    if not dest.exists():
+                        shutil.copy2(fp, dest)
                 dest_paths.append(dest)
             except Exception as e:
                 self._sys_msg(f"⚠️ Не удалось прикрепить {fp.name}: {e}")
@@ -1402,13 +1383,56 @@ class ChatApp(_DnDBase):
                 lines.append(f'    Полный путь: {dest}')
                 lines.append(f'    Вызов: {tool}("{dest.name}")')
             text += "\n\n" + "\n".join(lines)
-        if not self.agent and not self._init_agent(): return
+        # Полный текст для агента (с инструкциями по файлам) — нужен для «Повторить»
+        self.chat_messages[-1]["agent_text"] = text
+        self._start_request(text, self.chat_messages[:-1])
+
+    # ---------- Поток памяти агента ----------
+
+    def _new_thread(self):
+        """Новый поток памяти агента для текущего чата.
+        При следующем запросе в него будет передана краткая история чата."""
+        try:
+            from claude_agent_v3 import make_session_config
+            self.session_config = make_session_config(
+                f"gui_{self.chat_id[:8]}_{uuid.uuid4().hex[:6]}")
+        except ImportError:
+            pass
+        self._seed_history = True
+
+    def _start_request(self, agent_text, history_before):
+        """Отправить запрос агенту. history_before — видимые сообщения чата до этого запроса."""
+        if self.is_processing:
+            return
+        if not self.agent and not self._init_agent():
+            return
+        try:
+            from claude_agent_v3 import thread_size_chars, build_history_preamble
+            budget = int(self.settings.get("context_chars", 60000))
+            if not self._seed_history and \
+                    thread_size_chars(self.agent, self.session_config) > budget:
+                # Память потока (вместе с выводами инструментов) переполнена —
+                # начинаем новый поток с краткой историей, чтобы не превысить контекст модели
+                self._new_thread()
+                self._sys_msg("ℹ️ Память агента заполнена — продолжаю с краткой историей чата")
+            if self._seed_history:
+                agent_text = build_history_preamble(history_before) + agent_text
+                self._seed_history = False
+        except ImportError:
+            pass
         self.is_processing = True
         self._stop_event = threading.Event()
         self.send_btn.configure(text="■", fg_color=C["err"], hover_color="#B91C1C",
             command=self._stop_gen)
         self._show_streaming_bubble()
-        threading.Thread(target=self._process_stream, args=(text,), daemon=True).start()
+        threading.Thread(target=self._process_stream, args=(agent_text,), daemon=True).start()
+
+    def _busy_notice(self):
+        """True (и сообщение), если идёт генерация — переключать чат/настройки нельзя."""
+        if self.is_processing:
+            self._sys_msg("⏳ Дождитесь окончания ответа или нажмите ■")
+            return True
+        return False
 
     def _stop_gen(self):
         """Остановить генерацию."""
@@ -1520,14 +1544,8 @@ class ChatApp(_DnDBase):
         if stopped:
             # Прерванный ход может оставить в checkpoint вызов инструмента без
             # ответа — следующий запрос на том же thread_id API отклонит.
-            # Начинаем новый поток памяти агента.
-            try:
-                from claude_agent_v3 import make_session_config
-                self.session_config = make_session_config(
-                    f"gui_{self.chat_id[:8]}_{uuid.uuid4().hex[:6]}")
-            except ImportError:
-                pass
-            answer += "\n(Контекст агента сброшен из-за прерывания.)"
+            # Начинаем новый поток памяти агента с краткой историей чата.
+            self._new_thread()
         # Удаляем стриминг-пузырь
         if hasattr(self, '_stream_outer') and self._stream_outer.winfo_exists():
             self._stream_outer.destroy()
@@ -1543,7 +1561,7 @@ class ChatApp(_DnDBase):
         c = text.lower().strip()
         cmds = {
             "/help": lambda: self._sys_msg("/help • /files • /clear • /settings • /model • /dir • /export"),
-            "/clear": lambda: [w.destroy() for w in self.chat_scroll.winfo_children()] or self._show_welcome(),
+            "/clear": self._new_chat,  # очищает и экран, и историю, и память агента
             "/settings": self._open_settings,
             "/model": lambda: self._sys_msg(f"Модель: {self.settings.get('model','?')}"),
             "/dir": lambda: self._sys_msg(f"📂 {self._get_output_dir()}"),
@@ -1577,11 +1595,13 @@ class ChatApp(_DnDBase):
         except Exception:
             pass
         try:
-            from claude_agent_v3 import create_claude_agent, make_session_config
+            from claude_agent_v3 import create_claude_agent
             temp = self.settings.get("temperature", 0)
             self.agent = create_claude_agent(api_key=key, base_url=url, model=model_id,
-                use_memory=True, temperature=float(temp))
-            self.session_config = make_session_config(f"gui_{self.chat_id[:8]}")
+                use_memory=True, temperature=float(temp),
+                vision_model=self.settings.get("vision_model") or None)
+            # Новый агент — пустая память: передадим краткую историю текущего чата
+            self._new_thread()
             self.status_dot.configure(text_color=C["ok"])
             self.status_text.configure(text=T("connected"), text_color=C["ok"])
             self.model_pill.configure(text=f"  {model_id}  ")
@@ -1598,17 +1618,24 @@ class ChatApp(_DnDBase):
         self.send_btn.configure(text="↑", fg_color=C["accent"],
             hover_color=C["accent_h"], command=self._send)
         self._sys_msg(f"⚠️ {err}")
+        # Ошибка посреди хода может оставить поток памяти в некорректном состоянии
+        if self.agent:
+            self._new_thread()
 
     # ==================== NAV ====================
 
-    def _open_settings(self): SettingsWindow(self, self.settings, self._on_saved)
+    def _open_settings(self):
+        if self._busy_notice(): return
+        SettingsWindow(self, self.settings, self._on_saved)
 
     def _on_saved(self, s):
         old = self.settings; self.settings = s
         need_rebuild = False
 
         if (s.get("model") != old.get("model") or s.get("base_url") != old.get("base_url") or
-            s.get("api_key") != old.get("api_key") or s.get("output_dir") != old.get("output_dir")):
+            s.get("api_key") != old.get("api_key") or s.get("output_dir") != old.get("output_dir") or
+            s.get("temperature") != old.get("temperature") or
+            s.get("vision_model") != old.get("vision_model")):
             self.agent = None
 
         if (s.get("theme") != old.get("theme") or s.get("language") != old.get("language") or
@@ -1619,16 +1646,13 @@ class ChatApp(_DnDBase):
             self._rebuild_ui()
 
     def _new_chat(self):
+        if self._busy_notice(): return
         self._save_current()
         self.chat_id = uuid.uuid4().hex[:12]
         self.chat_title = T("new_chat"); self.chat_messages = []
         for w in self.chat_scroll.winfo_children(): w.destroy()
         self._show_welcome()
-        if self.agent:
-            try:
-                from claude_agent_v3 import make_session_config
-                self.session_config = make_session_config(f"gui_{self.chat_id[:8]}")
-            except ImportError: pass
+        self._new_thread()
         self._refresh_sidebar()
 
 
