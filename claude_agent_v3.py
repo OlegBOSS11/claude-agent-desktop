@@ -1693,7 +1693,8 @@ def delete_thread(agent, config_or_thread_id) -> bool:
     Можно вызывать с None / неизвестным thread_id (ничего не делает) и пока ход
     этого потока ещё дорабатывает в фоне (например, после стопа): тогда удаление
     откладывается до его завершения (фоновый поток-сборщик).
-    Возвращает True, если поток удалён сразу; False — отложено или нечего удалять."""
+    Возвращает True, если удаление выполнено сразу (для неизвестного thread_id —
+    пустая операция); False — удаление отложено, либо нет агента/checkpointer/id."""
     tid = _thread_id_of(config_or_thread_id)
     checkpointer = getattr(agent, "checkpointer", None) if agent is not None else None
     if not tid or not checkpointer or not hasattr(checkpointer, "delete_thread"):

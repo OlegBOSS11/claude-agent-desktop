@@ -1433,6 +1433,19 @@ class ChatApp(_DnDBase):
             return
 
         def refit(event=None, force=False):
+            if getattr(self, "_in_refit", False):
+                # Configure другого поля пришёл синхронно внутри пересчёта (геометрия,
+                # отрисовка полосы прокрутки) — откладываем, иначе при сужении окна
+                # с десятками сообщений вложенность доходит до RecursionError
+                self.after(0, refit, None, True)
+                return
+            self._in_refit = True
+            try:
+                _refit(force)
+            finally:
+                self._in_refit = False
+
+        def _refit(force):
             try:
                 if not tb.winfo_exists():
                     return
