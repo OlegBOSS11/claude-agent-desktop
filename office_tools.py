@@ -18,7 +18,7 @@ import tempfile
 import functools
 import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 # Excel библиотеки
 try:
@@ -83,31 +83,31 @@ set_dirs()
 def _resolve_file(filename: str, must_exist: bool = True) -> Optional[Path]:
     """
     Ищет файл по приоритету:
-    1. Абсолютный путь напрямую (если filename — абсолютный)
-    2. OUTPUT_DIR / basename
-    3. WORK_DIR / basename
-    4. Путь относительно текущей директории (если содержит разделители)
+    • путь с папками (абсолютный или относительный) — только этот путь
+      (относительный: от текущей папки, затем от OUTPUT_DIR и WORK_DIR);
+    • просто имя файла — OUTPUT_DIR / имя, затем WORK_DIR / имя.
 
     Возвращает Path или None если файл не найден.
     """
-    p = Path(filename)
+    p = Path(str(filename or "").strip())
     candidates: list = []
 
-    # Приоритет 1: абсолютный путь
-    if p.is_absolute():
+    if not p.name:
+        candidates = []  # пустое имя / «.» — не подменяем папкой
+    elif p.is_absolute() or p.parent != Path("."):
+        # Путь с папками (абсолютный или относительный) — ТОЛЬКО он сам:
+        # не подменяем одноимённым файлом из outputs/ или work/
         candidates.append(p)
-
-    # Приоритет 2 и 3: по имени файла в рабочих директориях
-    basename = p.name
-    candidates.append(OUTPUT_DIR / basename)
-    candidates.append(WORK_DIR / basename)
-
-    # Приоритет 4: относительный путь с подпапками
-    if not p.is_absolute() and p.parent != Path("."):
-        candidates.append(p)
+        if not p.is_absolute():
+            candidates.append(OUTPUT_DIR / p)
+            candidates.append(WORK_DIR / p)
+    else:
+        # Просто имя файла — ищем в папке вывода, затем в рабочей
+        candidates.append(OUTPUT_DIR / p.name)
+        candidates.append(WORK_DIR / p.name)
 
     for candidate in candidates:
-        if candidate.exists():
+        if candidate.is_file():
             return candidate
 
     if not must_exist:
