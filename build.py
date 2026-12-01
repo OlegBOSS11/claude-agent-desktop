@@ -85,7 +85,8 @@ def build(target):
     # Hidden imports
     for mod in ["langchain", "langchain_openai", "langchain_community",
                 "langchain_core", "langgraph", "openpyxl", "pandas",
-                "customtkinter", "duckduckgo_search"]:
+                "customtkinter", "duckduckgo_search",
+                "claude_agent_v3", "office_tools"]:
         cmd.extend(["--hidden-import", mod])
 
     cmd.append(str(main))

@@ -51,14 +51,9 @@ logging.basicConfig(level=logging.WARNING, stream=sys.stderr,
                     format="%(asctime)s [%(levelname)s] %(message)s")
 
 with contextlib.redirect_stdout(sys.stderr):
-    import claude_agent_v3 as core
+    import office_tools as core
 
-if ARGS.output_dir:
-    core.OUTPUT_DIR = Path(ARGS.output_dir).expanduser().resolve()
-    core.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-if ARGS.work_dir:
-    core.WORK_DIR = Path(ARGS.work_dir).expanduser().resolve()
-    core.WORK_DIR.mkdir(parents=True, exist_ok=True)
+core.set_dirs(output_dir=ARGS.output_dir, work_dir=ARGS.work_dir)
 
 # MCP Python SDK 2.x (MCPServer) или 1.x (FastMCP) — API регистрации одинаковый
 try:
@@ -87,8 +82,8 @@ server = _Server(name="office-tools", instructions=INSTRUCTIONS)
 
 
 def _register(tool_obj, read_only: bool, destructive: bool = False):
-    """Регистрирует инструмент из claude_agent_v3 (LangChain-tool или функцию)."""
-    fn = getattr(tool_obj, "func", tool_obj)
+    """Регистрирует функцию из office_tools как MCP-инструмент."""
+    fn = tool_obj
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):

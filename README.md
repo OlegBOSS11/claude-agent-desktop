@@ -32,7 +32,8 @@
 ```
 claude-agent-desktop/
 ├── claude_agent_gui.py      # GUI приложение (главный файл)
-├── claude_agent_v3.py       # Движок агента (tools, LangChain)
+├── claude_agent_v3.py       # Движок агента (LangChain, веб/bash/python, память)
+├── office_tools.py          # Офисные инструменты (Excel/PDF/Word/картинки), без LangChain
 ├── office_mcp_server.py     # Офисные инструменты как MCP-сервер
 ├── requirements.txt         # Зависимости десктоп-приложения
 ├── requirements-mcp.txt     # Зависимости MCP-сервера (без LangChain)
@@ -141,9 +142,16 @@ python office_mcp_server.py --output-dir ~/Documents/office-mcp   # провер
   `image_convert`, `image_crop`, `image_adjust`
 - Файлы: `list_files`, `view_file`, `create_file`
 
-Чтение принимает полный путь к файлу. Новые файлы создаются только в `--output-dir`;
-`excel_edit_cell`, `excel_add_formulas`, `excel_style` изменяют указанный файл на месте
-(помечены как destructive). Инструменты чтения помечены `readOnlyHint`.
+Чтение принимает полный путь к файлу. Новые файлы создаются только в `--output-dir`.
+`excel_edit_cell`, `excel_add_formulas`, `excel_style` меняют файл на месте, только если он
+лежит в папке вывода; файл в другом месте не трогается — правки сохраняются в его копию
+в папке вывода (путь возвращается в ответе). Инструменты чтения помечены `readOnlyHint`.
+
+Excel: значения формул берутся из сохранённых Excel результатов. Если файл сохранён не
+в Excel (например, после правки формул этими инструментами), вместо пустых ячеек
+показывается текст формулы с предупреждением — пересчитать можно, открыв и сохранив
+файл в Excel или LibreOffice. Коды с ведущими нулями («007») и длинные номера остаются
+текстом.
 Bash, Python, веб-поиск и браузер в MCP-сервер не входят — у клиентов есть свои.
 
 ### Hermes Agent
