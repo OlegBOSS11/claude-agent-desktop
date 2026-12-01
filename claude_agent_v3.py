@@ -299,6 +299,14 @@ def _resolve_file(filename: str, must_exist: bool = True) -> Optional[Path]:
     return None
 
 
+def _out_path(filename: str) -> Path:
+    """Путь для СОЗДАВАЕМОГО файла: всегда внутри OUTPUT_DIR (без абсолютных путей и ../)."""
+    name = Path(str(filename).replace("\\", "/")).name
+    if not name or name in (".", ".."):
+        raise ValueError(f"Некорректное имя файла: {filename!r}")
+    return OUTPUT_DIR / name
+
+
 # ============ HELPERS: SECURITY ============
 
 def _is_safe_url(url: str) -> Optional[str]:
@@ -356,6 +364,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 # Глобальный экземпляр LLM — используется инструментом document_analyze_full
 _llm_instance = None
+# Параметры подключения текущего агента (для image_analyze)
+_llm_config: Dict[str, Any] = {}
 
 
 # ============ HELPERS: DOCUMENT CHUNKING ============
@@ -422,6 +432,9 @@ def _extract_full_text(filename: str) -> str:
 
 def _chunk_text(text: str, chunk_size: int = 3000, overlap: int = 300) -> list:
     """Разбить текст на перекрывающиеся чанки по границам абзацев/предложений."""
+    chunk_size = max(int(chunk_size), 500)
+    # Перекрытие не больше четверти чанка — иначе цикл может не продвигаться
+    overlap = max(0, min(int(overlap), chunk_size // 4))
     if len(text) <= chunk_size:
         return [text]
 
@@ -439,9 +452,9 @@ def _chunk_text(text: str, chunk_size: int = 3000, overlap: int = 300) -> list:
                     break
 
         chunks.append(text[start:min(end, len(text))])
-        start = end - overlap
-        if start >= len(text):
-            break
+        if end >= len(text):
+            break  # последний чанк уже дошёл до конца — хвост не дублируем
+        start = max(end - overlap, start + 1)
 
     return chunks
 
@@ -602,7 +615,7 @@ def excel_create(filename: str, data: str, sheet_name: str = "Sheet1") -> str:
                     max_length = max(max_length, len(str(cell.value)))
             ws.column_dimensions[column_letter].width = min(max_length + 2, 50)
 
-        filepath = OUTPUT_DIR / filename
+        filepath = _out_path(filename)
         wb.save(filepath)
         return f"✓ Excel создан: {filepath} ({len(rows)} строк)"
     except json.JSONDecodeError as e:
@@ -798,25 +811,31 @@ def excel_from_csv(csv_filename: str, excel_filename: str) -> str:
 
         # Определяем кодировку
         df = None
-        encodings = ["utf-8", "cp1251", "latin-1"]
-        separators = [",", ";", "\t"]
+        fallback = None  # однoколоночный результат — если ничего лучше не найдётся
+        encodings = ["utf-8-sig", "cp1251", "latin-1"]
+        separators = [";", ",", "\t"]
 
         for enc in encodings:
             for sep in separators:
                 try:
-                    df = pd.read_csv(csv_path, encoding=enc, sep=sep)
-                    # Проверяем что прочиталось разумно (> 1 колонки или 1 строка)
-                    if len(df.columns) > 1 or len(df) > 0:
-                        break
+                    candidate = pd.read_csv(csv_path, encoding=enc, sep=sep)
                 except (UnicodeDecodeError, pd.errors.ParserError):
                     continue
-            if df is not None and len(df.columns) > 1:
+                # Разделитель угадан, только если получилось больше одной колонки
+                if len(candidate.columns) > 1:
+                    df = candidate
+                    break
+                if fallback is None:
+                    fallback = candidate
+            if df is not None:
                 break
+        if df is None:
+            df = fallback
 
         if df is None:
             return "Не удалось прочитать CSV — неизвестная кодировка или формат"
 
-        excel_path = OUTPUT_DIR / excel_filename
+        excel_path = _out_path(excel_filename)
 
         with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
             df.to_excel(writer, index=False, sheet_name='Data')
@@ -1170,7 +1189,7 @@ def excel_create_pivot(
         pivot = df.pivot_table(**pivot_params)
 
         # Сохраняем с форматированием
-        output_path = OUTPUT_DIR / output_file
+        output_path = _out_path(output_file)
 
         with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
             pivot.to_excel(writer, sheet_name='Сводная')
@@ -1417,7 +1436,7 @@ def pdf_extract_pages(filename: str, pages: str, output_filename: str) -> str:
             if 0 <= pn < len(doc):
                 new_doc.insert_pdf(doc, from_page=pn, to_page=pn)
 
-        output_path = OUTPUT_DIR / output_filename
+        output_path = _out_path(output_filename)
         new_doc.save(str(output_path))
         new_doc.close()
         doc.close()
@@ -1519,7 +1538,7 @@ def docx_create(filename: str, content: str, title: str = "") -> str:
             else:
                 doc.add_paragraph(line_stripped)
 
-        output_path = OUTPUT_DIR / filename
+        output_path = _out_path(filename)
         doc.save(str(output_path))
 
         return f"✓ Word создан: {filename} ({len(doc.paragraphs)} параграфов)"
@@ -1608,7 +1627,7 @@ def image_resize(filename: str, width: int, height: int = 0, output_filename: st
         resized = img.resize((width, height), Image.LANCZOS)
 
         out_name = output_filename or filepath.name
-        out_path = OUTPUT_DIR / out_name
+        out_path = _out_path(out_name)
         resized.save(out_path)
 
         img.close()
@@ -1652,7 +1671,7 @@ def image_convert(filename: str, output_format: str, output_filename: str = "") 
         if not output_filename:
             output_filename = filepath.stem + "." + fmt
 
-        out_path = OUTPUT_DIR / output_filename
+        out_path = _out_path(output_filename)
         img.save(out_path)
         img.close()
 
@@ -1687,7 +1706,7 @@ def image_crop(filename: str, left: int, top: int, right: int, bottom: int,
         cropped = img.crop((left, top, right, bottom))
 
         out_name = output_filename or f"cropped_{filepath.name}"
-        out_path = OUTPUT_DIR / out_name
+        out_path = _out_path(out_name)
         cropped.save(out_path)
 
         img.close()
@@ -1732,7 +1751,7 @@ def image_adjust(filename: str, brightness: float = 1.0, contrast: float = 1.0,
             img = img.rotate(rotate, expand=True)
 
         out_name = output_filename or f"adjusted_{filepath.name}"
-        out_path = OUTPUT_DIR / out_name
+        out_path = _out_path(out_name)
         img.save(out_path)
         img.close()
 
@@ -1756,84 +1775,53 @@ def image_analyze(filename: str, question: str = "Что изображено н
         question: Вопрос о содержимом изображения
     """
     import base64
+    import io
     try:
         filepath = _resolve_file(filename)
         if not filepath:
             return f"Файл не найден: {filename}"
+        if not _llm_config.get("api_key"):
+            return "⚠️ Агент не инициализирован — нет API-ключа для Vision-анализа"
 
-        # Определить MIME тип
-        ext = filepath.suffix.lower()
-        mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-                    ".webp": "image/webp", ".gif": "image/gif"}
-        mime = mime_map.get(ext, "image/jpeg")
+        # Перекодируем в JPEG/PNG не больше 1568px — поддерживаются любые форматы
+        # (bmp, tiff...), и картинка не превышает лимиты API
+        if IMAGE_AVAILABLE:
+            with Image.open(filepath) as img:
+                img.thumbnail((1568, 1568))
+                buf = io.BytesIO()
+                if img.mode in ("RGBA", "LA", "P"):
+                    img.convert("RGBA").save(buf, format="PNG"); mime = "image/png"
+                else:
+                    img.convert("RGB").save(buf, format="JPEG", quality=90); mime = "image/jpeg"
+                raw = buf.getvalue()
+        else:
+            mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                    ".webp": "image/webp", ".gif": "image/gif"}.get(filepath.suffix.lower())
+            if not mime:
+                return "⚠️ Формат не поддерживается без Pillow (pip install Pillow)"
+            raw = filepath.read_bytes()
+        img_b64 = base64.b64encode(raw).decode("ascii")
 
-        # Кодируем в base64
-        with open(filepath, "rb") as f:
-            img_b64 = base64.b64encode(f.read()).decode("utf-8")
-
-        # Отправляем в текущую модель через OpenAI-совместимый API
-        import urllib.request
-        api_key = ""
-        base_url = ""
-        model = ""
-
-        # Читаем настройки из settings.json
-        settings_file = BASE_DIR / "settings.json"
-        if settings_file.exists():
-            try:
-                with open(settings_file, "r", encoding="utf-8") as sf:
-                    s = json.load(sf)
-                api_key = s.get("api_key", "")
-                base_url = s.get("base_url", "")
-                model = s.get("model", "")
-            except Exception:
-                pass
-
-        # Fallback на env
-        api_key = api_key or os.getenv("PROXYAPI_KEY", "")
-        base_url = base_url or os.getenv("BASE_URL", "https://openai.api.proxyapi.ru/v1")
-        model = model or os.getenv("VISION_MODEL", "claude-3-5-haiku-20241022")
-
-        # Убираем /v1 если есть — добавим сами
-        base_url = base_url.rstrip("/")
-        if not base_url.endswith("/v1"):
-            base_url += "/v1"
-
-        if not api_key:
-            return "⚠️ Нет API-ключа для Vision-анализа"
-
-        logger.info(f"Vision: model={model}, url={base_url}")
-
-        payload = {
-            "model": model,
-            "max_tokens": 1024,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{img_b64}"}},
-                    {"type": "text", "text": question}
-                ]
-            }]
-        }
-
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{base_url}/chat/completions",
-            data=data,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}"
-            }
+        # Тот же ключ/URL/прокси, что и у агента; модель — vision-модель из настроек
+        model = _llm_config.get("vision_model") or _llm_config.get("model")
+        logger.info(f"Vision: model={model}")
+        vision_llm = ChatOpenAI(
+            model=model, api_key=_llm_config["api_key"],
+            base_url=_llm_config.get("base_url"), max_completion_tokens=1024, timeout=90,
         )
-
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-
-        answer = result.get("choices", [{}])[0].get("message", {}).get("content", "")
+        from langchain_core.messages import HumanMessage
+        resp = vision_llm.invoke([HumanMessage(content=[
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{img_b64}"}},
+            {"type": "text", "text": question},
+        ])], config={"callbacks": []})
+        answer = resp.content if isinstance(resp.content, str) else " ".join(
+            b.get("text", "") for b in resp.content if isinstance(b, dict))
         return answer or "Не удалось получить описание"
 
     except Exception as e:
-        return f"⚠️ Ошибка анализа: {e}"
+        return (f"⚠️ Ошибка анализа: {e}\n"
+                f"Проверьте, что модель «{_llm_config.get('vision_model') or _llm_config.get('model')}» "
+                f"умеет работать с изображениями (Настройки → Vision-модель).")
 
 
 @tool
@@ -2091,7 +2079,7 @@ def browser_screenshot(filename: str = "screenshot.png") -> str:
         return "⚠️ Браузер не запущен"
 
     try:
-        out_path = OUTPUT_DIR / filename
+        out_path = _out_path(filename)
         driver.save_screenshot(str(out_path))
         return f"Скриншот сохранён: {out_path}"
     except Exception as e:
@@ -2133,7 +2121,8 @@ def document_analyze_full(filename: str, task: str, chunk_size: int = 3000) -> s
         )
 
     # 2. Разбить на чанки с перекрытием
-    overlap = max(200, chunk_size // 10)
+    chunk_size = max(int(chunk_size), 500)
+    overlap = min(max(200, chunk_size // 10), chunk_size // 4)
     chunks = _chunk_text(text, chunk_size=chunk_size, overlap=overlap)
     n = len(chunks)
 
@@ -2259,6 +2248,7 @@ def create_claude_agent(
     model: str = "claude-3-5-haiku-20241022",
     use_memory: bool = True,
     temperature: float = 0,
+    vision_model: Optional[str] = None,
 ):
     """Создать агента с памятью.
 
@@ -2267,6 +2257,7 @@ def create_claude_agent(
         base_url: URL прокси-сервера
         model: Идентификатор модели
         use_memory: Использовать MemorySaver для сохранения контекста
+        vision_model: Модель для image_analyze (по умолчанию — VISION_MODEL или model)
     """
     api_key = api_key or os.getenv("PROXYAPI_KEY")
     if not api_key:
@@ -2288,8 +2279,12 @@ def create_claude_agent(
     model_instance = ChatOpenAI(**model_kwargs)
 
     # Сохраняем экземпляр LLM для использования в document_analyze_full
-    global _llm_instance
+    global _llm_instance, _llm_config
     _llm_instance = model_instance
+    _llm_config = {
+        "api_key": api_key, "base_url": base_url, "model": model,
+        "vision_model": vision_model or os.getenv("VISION_MODEL") or model,
+    }
 
     checkpointer = MemorySaver() if use_memory else None
 
@@ -2302,6 +2297,40 @@ def create_claude_agent(
 
 
 # ============ HELPERS ============
+
+def thread_size_chars(agent, session_config: Dict[str, Any]) -> int:
+    """Сколько символов уже накоплено в памяти потока (сообщения + выводы инструментов).
+    Возвращает 0, если поток пуст или состояние недоступно."""
+    try:
+        state = agent.get_state(session_config)
+        msgs = (state.values or {}).get("messages", []) if state else []
+        return sum(len(str(getattr(m, "content", ""))) for m in msgs)
+    except Exception:
+        return 0
+
+
+def build_history_preamble(messages: list, max_chars: int = 12000) -> str:
+    """Краткая выжимка видимой истории чата для нового потока памяти агента.
+    Берутся последние сообщения (user/bot), каждое обрезается, общий объём ≤ max_chars."""
+    parts: list = []
+    total = 0
+    for m in reversed(messages):
+        sender = m.get("sender")
+        if sender not in ("user", "bot"):
+            continue
+        text = str(m.get("text", "")).strip()
+        if len(text) > 1500:
+            text = text[:1500] + " …(обрезано)"
+        line = f"{'Пользователь' if sender == 'user' else 'Ассистент'}: {text}"
+        if total + len(line) > max_chars:
+            break
+        parts.append(line)
+        total += len(line)
+    if not parts:
+        return ""
+    parts.reverse()
+    return ("[Контекст предыдущей части этого чата (для справки, не отвечай на него):]\n"
+            + "\n\n".join(parts) + "\n[Конец контекста]\n\n")
 
 def make_session_config(thread_id: Optional[str] = None) -> Dict[str, Any]:
     """Создаёт конфиг сессии с уникальным thread_id."""
