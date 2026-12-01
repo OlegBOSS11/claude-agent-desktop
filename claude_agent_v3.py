@@ -305,16 +305,62 @@ def _is_safe_url(url: str) -> Optional[str]:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         err, _ips = _resolve_public(hostname, port)
         if err and err.startswith("⛔ Не удалось разрешить") and _goes_via_proxy(parsed):
-            # Сеть только через прокси (без прямого DNS): имя разрешит прокси.
-            # Числовые адреса резолвятся локально и проверены выше; внутренние
-            # однословные имена и .local/.lan/.internal не пропускаем.
-            host = hostname.lower().rstrip(".")
-            if "." in host and not host.endswith((".local", ".lan", ".internal",
-                                                  ".localdomain", ".home", ".corp")):
-                return None
+            # Сеть только через прокси (без прямого DNS): имя разрешит прокси,
+            # проверить итоговый IP здесь нельзя. Числовые адреса резолвятся
+            # локально и проверены выше; имена, которые явно ведут во внутреннюю
+            # сеть (встроенный IP, wildcard-DNS, внутренние зоны), не пропускаем.
+            # Остаточный риск: обычное FQDN, которое DNS прокси резолвит во
+            # внутреннюю сеть (intranet.company.com), отличить отсюда невозможно.
+            why = _proxy_host_suspicious(hostname)
+            if why:
+                return f"⛔ Доступ запрещён: {hostname} ({why})"
+            return None
         return err
     except Exception:
         return "⛔ Некорректный URL"
+
+
+# Сервисы wildcard-DNS / DNS-rebinding: <ip>.nip.io → <ip>, *.localtest.me → 127.0.0.1
+_REBIND_DOMAINS = (
+    "nip.io", "sslip.io", "xip.io", "xip.name", "nip.direct", "localtest.me", "lvh.me",
+    "traefik.me", "vcap.me", "lacolhost.com", "localh.st", "fuf.me", "1u.ms",
+    "rbndr.us", "rebind.it", "rebind.network", "local.gd", "localdev.me",
+    "ip.addr.tools", "backname.io", "nip.codes", "xip.lhjmmc.cn", "mysslip.io",
+)
+# Внутренние / служебные зоны
+_INTERNAL_SUFFIXES = (
+    "local", "lan", "internal", "intranet", "localdomain", "localhost", "home",
+    "home.arpa", "corp", "private", "svc", "cluster.local", "test", "invalid",
+    "example", "arpa",
+)
+# IPv4, встроенный в имя: 10.0.0.1 / 10-0-0-1 / 10_0_0_1 (часть метки или несколько меток)
+_EMBEDDED_IPV4_RE = re.compile(r"(?<![0-9])(?:[0-9]{1,3}[.\-_]){3}[0-9]{1,3}(?![0-9])")
+
+
+def _proxy_host_suspicious(hostname: str) -> Optional[str]:
+    """Причина не пускать имя через прокси (прокси сам резолвит его, возможно, во
+    внутреннюю сеть) или None. Только для режима «сеть только через прокси»."""
+    host = hostname.lower().rstrip(".")
+    if "." not in host:
+        return "однословное (внутреннее) имя"
+    for suf in _INTERNAL_SUFFIXES:
+        if host == suf or host.endswith("." + suf):
+            return f"внутренняя зона .{suf}"
+    for dom in _REBIND_DOMAINS:
+        if host == dom or host.endswith("." + dom):
+            return f"wildcard-DNS сервис {dom}"
+    if _EMBEDDED_IPV4_RE.search(host):
+        return "имя содержит IP-адрес"
+    for token in re.split(r"[.\-_]", host):
+        # 7f000001 / 0x7f000001 (hex-IPv4), 2130706433 (десятичный IPv4)
+        t = token[2:] if token.startswith("0x") else token
+        if len(t) == 8 and re.fullmatch(r"[0-9a-f]{8}", t) and re.search(r"[0-9]", t):
+            return "имя содержит IP-адрес (hex)"
+        if re.fullmatch(r"[0-9]{8,10}", token) and int(token) < 2 ** 32:
+            return "имя содержит IP-адрес (число)"
+    if "--" in host.split(".", 1)[0] and re.search(r"[0-9a-f]+--[0-9a-f]*", host):
+        return "имя содержит IPv6-адрес"  # sslip-стиль: fe80--1.example
+    return None
 
 
 def _goes_via_proxy(parsed) -> bool:

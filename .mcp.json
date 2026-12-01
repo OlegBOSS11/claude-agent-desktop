@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "office": {
+      "command": "${OFFICE_MCP_PYTHON:-python3}",
+      "args": ["office_mcp_server.py", "--output-dir", "${OFFICE_MCP_OUTPUT_DIR:-outputs}"]
+    }
+  }
+}

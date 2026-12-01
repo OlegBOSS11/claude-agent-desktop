@@ -8,3 +8,6 @@ outputs/
 work/
 chat_history/
 settings.json
+exports/
+.venv-mcp/
+.claude/settings.local.json
