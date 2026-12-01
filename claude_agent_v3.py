@@ -27,6 +27,7 @@ import subprocess
 import json
 import logging
 import uuid
+import threading
 import atexit
 import ipaddress
 from pathlib import Path
@@ -441,6 +442,7 @@ def bash_execute(command: str) -> str:
     try:
         result = subprocess.run(
             command, shell=True, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
             timeout=30, cwd=str(ot.WORK_DIR)
         )
         parts = []
@@ -483,7 +485,10 @@ def python_execute(code: str) -> str:
 
         result = subprocess.run(
             [sys.executable, str(script)],
-            capture_output=True, text=True, timeout=30, cwd=str(ot.WORK_DIR)
+            capture_output=True, text=True, timeout=30, cwd=str(ot.WORK_DIR),
+            encoding="utf-8", errors="replace",
+            # иначе на Windows print() кириллицы/эмодзи падает в cp1251-консоли
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
         )
 
         script.unlink(missing_ok=True)
@@ -619,7 +624,16 @@ def fetch_url(url: str) -> str:
         })
         opener = urllib.request.build_opener(_SafeRedirectHandler)
         with opener.open(req, timeout=15) as resp:
-            raw = resp.read(100000).decode("utf-8", errors="replace")
+            charset = resp.headers.get_content_charset()
+            body = resp.read(100000)
+        if not charset:
+            # кодировка может быть указана только в <meta charset=...> (напр. windows-1251)
+            m = re.search(rb'<meta[^>]+charset=["\']?([\w-]+)', body[:4096], re.IGNORECASE)
+            charset = m.group(1).decode("ascii", "ignore") if m else "utf-8"
+        try:
+            raw = body.decode(charset, errors="replace")
+        except LookupError:
+            raw = body.decode("utf-8", errors="replace")
 
         # Простое извлечение текста из HTML
         import re as _re
@@ -643,9 +657,16 @@ def fetch_url(url: str) -> str:
 # ============ BROWSER (Selenium, опционально) ============
 
 _browser_driver = None
+_browser_lock = threading.RLock()  # инструменты могут вызываться параллельно
+
 
 def _get_browser():
-    """Получить или создать экземпляр браузера."""
+    """Получить или создать экземпляр браузера (один на процесс)."""
+    with _browser_lock:
+        return _get_browser_unlocked()
+
+
+def _get_browser_unlocked():
     global _browser_driver
     if _browser_driver:
         try:
@@ -831,7 +852,10 @@ def browser_extract(selector: str) -> str:
         if not results:
             return f"⚠️ Элементы найдены ({len(elements)}), но пустые"
 
-        return f"Найдено {len(results)} элементов:\n\n" + "\n---\n".join(results)
+        out = f"Найдено {len(results)} элементов:\n\n" + "\n---\n".join(results)
+        if len(out) > 8000:  # не переполняем контекст модели
+            out = out[:8000] + "\n\n... (обрезано — уточни селектор)"
+        return out
     except Exception as e:
         return f"⚠️ Ошибка: {e}"
 
@@ -910,13 +934,15 @@ def document_analyze_full(filename: str, task: str, chunk_size: int = 3000) -> s
 
     # Внутренние вызовы LLM — без унаследованных callbacks, чтобы промежуточные
     # ответы не попадали в стрим основного агента; с ограничением длины ответа.
-    _MAP_MAX_TOKENS = 600
+    # У reasoning-моделей лимит включает токены рассуждения — с лимитом 600
+    # видимый ответ часто пустой, поэтому даём заметно больший запас
+    _MAP_MAX_TOKENS = 4000 if is_reasoning_model(_llm_config.get("model", "")) else 600
     _REDUCE_BUDGET_CHARS = max(chunk_size * 4, 12000)  # бюджет входа одного reduce-вызова
 
     def _llm(prompt: str, max_tokens: Optional[int] = None) -> str:
         llm = _llm_instance.bind(max_completion_tokens=max_tokens) if max_tokens else _llm_instance
         resp = llm.invoke(prompt, config={"callbacks": []})
-        return (resp.content if hasattr(resp, "content") else str(resp)).strip()
+        return _content_text(getattr(resp, "content", resp)).strip()
 
     # 3. MAP — анализируем каждый чанк независимо, кратко
     partial_results = []
@@ -1023,6 +1049,12 @@ else:
     logger.info(f"ℹ️ Selenium не установлен — браузерные инструменты отключены")
 
 
+def is_reasoning_model(model: str) -> bool:
+    """Модели-рассуждатели: не принимают temperature, лимит токенов включает рассуждение."""
+    name = model.lower().rsplit("/", 1)[-1]  # «openai/o3-mini» → «o3-mini»
+    return bool(re.match(r"^(o\d+(-|$)|gpt-5)", name)) or "reasoner" in name or name.endswith("-thinking")
+
+
 def create_claude_agent(
     api_key: Optional[str] = None,
     base_url: str = "https://openai.api.proxyapi.ru/v1",
@@ -1030,6 +1062,7 @@ def create_claude_agent(
     use_memory: bool = True,
     temperature: float = 0,
     vision_model: Optional[str] = None,
+    max_output_tokens: int = 8192,
 ):
     """Создать агента с памятью.
 
@@ -1039,20 +1072,20 @@ def create_claude_agent(
         model: Идентификатор модели
         use_memory: Использовать MemorySaver для сохранения контекста
         vision_model: Модель для image_analyze (по умолчанию — VISION_MODEL или model)
+        max_output_tokens: Лимит длины ответа (уменьшите для моделей с маленьким контекстом)
     """
     api_key = api_key or os.getenv("PROXYAPI_KEY")
     if not api_key:
         raise ValueError("Добавьте PROXYAPI_KEY в .env файл")
 
     # Модели-рассуждатели не поддерживают temperature
-    no_temp_models = ["deepseek-reasoner", "o1", "o1-mini", "o1-preview", "o3", "o3-mini"]
-    skip_temp = any(m in model.lower() for m in no_temp_models)
+    skip_temp = is_reasoning_model(model)
 
     model_kwargs = {
         "model": model,
         "api_key": api_key,
         "base_url": base_url,
-        "max_completion_tokens": 8192,
+        "max_completion_tokens": int(max_output_tokens),
     }
     if not skip_temp:
         model_kwargs["temperature"] = temperature
@@ -1136,6 +1169,21 @@ def run_agent(
     return {"output": answer, "messages": result["messages"]}
 
 
+def _content_text(content) -> str:
+    """Текст из content сообщения: строка или список блоков (text/reasoning/...)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") in ("text", "output_text"):
+                parts.append(block.get("text", ""))
+        return "".join(parts)
+    return ""
+
+
 def run_agent_stream(
     agent,
     query: str,
@@ -1151,6 +1199,8 @@ def run_agent_stream(
 
     full_answer = ""
     stopped = False
+    error = None
+    last_msg_id = None
     try:
         for event in agent.stream(
             {"messages": [{"role": "user", "content": query}]},
@@ -1172,20 +1222,32 @@ def run_agent_stream(
             node = (meta or {}).get("langgraph_node")
             if node is not None and node not in ("model", "agent"):
                 continue
-            content = getattr(msg, 'content', '')
-            if content and isinstance(content, str):
-                full_answer += content
-                if on_token:
-                    on_token(content)
+            text = _content_text(getattr(msg, "content", ""))
+            if not text:
+                continue
+            # Новое сообщение модели (например, после вызова инструмента) —
+            # отделяем от предыдущего текста, чтобы не склеивались предложения
+            msg_id = getattr(msg, "id", None)
+            if msg_id and last_msg_id and msg_id != last_msg_id \
+                    and full_answer and not full_answer.endswith("\n"):
+                text = "\n\n" + text
+            if msg_id:
+                last_msg_id = msg_id
+            full_answer += text
+            if on_token:
+                on_token(text)
     except Exception as e:
         logger.error(f"Ошибка стрима: {e}")
         if not full_answer:
             raise
+        # Часть ответа уже есть — не выдаём её за полный ответ
+        error = str(e)
+        stopped = True
 
     if not full_answer:
         full_answer = "Нет ответа"
 
-    return {"output": full_answer, "stopped": stopped}
+    return {"output": full_answer, "stopped": stopped, "error": error}
 
 
 # ============ MAIN ============

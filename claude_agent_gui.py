@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Optional, Dict, Any, List
 from tkinter import filedialog
 import tkinter as tk
+import tkinter.font as tkfont
 
 # Keyring — безопасное хранение API-ключей (опционально)
 try:
@@ -115,8 +116,33 @@ if getattr(sys, 'frozen', False):
 else:
     APP_DIR = Path(__file__).resolve().parent
 
-SETTINGS_FILE = APP_DIR / "settings.json"
-HISTORY_DIR = APP_DIR / "chat_history"
+
+
+def _user_data_dir() -> Path:
+    """Папка данных пользователя (настройки, история, файлы) по правилам ОС."""
+    home = Path.home()
+    if platform.system() == "Windows":
+        return Path(os.environ.get("APPDATA", home / "AppData" / "Roaming")) / "ClaudeAgent"
+    if platform.system() == "Darwin":
+        return home / "Library" / "Application Support" / "ClaudeAgent"
+    return Path(os.environ.get("XDG_DATA_HOME", home / ".local" / "share")) / "claude-agent"
+
+
+def _pick_data_dir() -> Path:
+    """Рядом с программой — если там уже есть данные или это запуск из исходников и
+    папка доступна для записи; иначе (сборка в Program Files, .app) — папка пользователя."""
+    writable = os.access(APP_DIR, os.W_OK)
+    has_data = (APP_DIR / "settings.json").exists() or (APP_DIR / "chat_history").exists()
+    if writable and (has_data or not getattr(sys, "frozen", False)):
+        return APP_DIR
+    d = _user_data_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+DATA_DIR = _pick_data_dir()
+SETTINGS_FILE = DATA_DIR / "settings.json"
+HISTORY_DIR = DATA_DIR / "chat_history"
 
 PRESET_MODELS = [
     "claude-opus-4-6", "claude-opus-4-5", "claude-sonnet-4-5",
@@ -186,6 +212,23 @@ def _defaults():
         "bg_image": "", "language": "Русский",
     }
 
+def _atomic_write_json(path: Path, data, private: bool = False) -> None:
+    """Запись JSON через временный файл: при сбое старый файл остаётся целым.
+    private=True — файл сразу создаётся с правами только для владельца (Unix)."""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        if private and platform.system() != "Windows":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+
+
 def load_settings():
     d = _defaults()
     try:
@@ -214,11 +257,8 @@ def save_settings(s):
         except Exception:
             pass  # если keyring недоступен — fallback в файл
     try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(s_to_file, f, ensure_ascii=False, indent=2)
-        # Ограничиваем права файла только владельцем (Unix)
-        if platform.system() != "Windows":
-            os.chmod(SETTINGS_FILE, 0o600)
+        # Права «только владелец» выставляются до записи (ключ может быть в файле)
+        _atomic_write_json(SETTINGS_FILE, s_to_file, private=True)
     except Exception:
         pass
 
@@ -232,8 +272,8 @@ def user_bubble(s): return BUBBLE_COLORS.get(s.get("bubble_color", "Синий")
 class ChatHistory:
     def __init__(self): HISTORY_DIR.mkdir(exist_ok=True)
     def save_chat(self, cid, title, msgs):
-        with open(HISTORY_DIR / f"{cid}.json", "w", encoding="utf-8") as f:
-            json.dump({"id": cid, "title": title, "updated": datetime.now().isoformat(), "messages": msgs}, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(HISTORY_DIR / f"{cid}.json",
+            {"id": cid, "title": title, "updated": datetime.now().isoformat(), "messages": msgs})
     def load_chat(self, cid):
         p = HISTORY_DIR / f"{cid}.json"
         if not p.exists(): return None
@@ -259,13 +299,27 @@ class ChatHistory:
             elif s == "bot": lines.append(f"**Ассистент:**\n{t}\n")
             else: lines.append(f"*{t}*\n")
             lines.append("---\n")
-        safe = re.sub(r'[^\w\s-]', '', data.get('title','chat'))[:40].strip()
-        exp = APP_DIR / "exports"; exp.mkdir(exist_ok=True)
+        # Только буквы/цифры/«-»/«_»: перевод строки и т.п. в имени файла ломают запись на Windows
+        safe = re.sub(r'[^\w-]+', '_', data.get('title', 'chat'))[:40].strip('_') or "chat"
+        exp = DATA_DIR / "exports"; exp.mkdir(exist_ok=True)
         out = exp / f"{safe}_{cid[:8]}.{fmt}"
         with open(out, "w", encoding="utf-8") as f: f.write("\n".join(lines))
         return str(out)
 
 hist = ChatHistory()
+
+_URL_RE = r'https?://[^\s\)\]\},<>\"\'`]+'
+
+
+def _clean_url(url: str) -> str:
+    """Убрать хвостовую пунктуацию и markdown, захваченные вместе со ссылкой."""
+    return url.rstrip(".,;:!?*_'\"»")
+
+
+def _find_urls(text: str) -> list:
+    """Уникальные ссылки в порядке появления."""
+    return list(dict.fromkeys(_clean_url(u) for u in re.findall(_URL_RE, text)))
+
 
 def open_file(fp):
     try:
@@ -530,7 +584,11 @@ if DND_AVAILABLE:
     class _DnDBase(ctk.CTk, TkinterDnD.DnDWrapper):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self.TkdndVersion = TkinterDnD._require(self)
+            try:
+                self.TkdndVersion = TkinterDnD._require(self)
+            except Exception as e:  # библиотека tkdnd не найдена (например, в сборке)
+                print(f"Drag & Drop отключён: {e}", file=sys.stderr)
+                self.TkdndVersion = None
 else:
     _DnDBase = ctk.CTk
 
@@ -594,7 +652,19 @@ class ChatApp(_DnDBase):
     def _get_output_dir(self):
         c = self.settings.get("output_dir", "")
         if c and Path(c).exists(): return Path(c)
-        d = APP_DIR / "outputs"; d.mkdir(exist_ok=True); return d
+        if c and not getattr(self, "_warned_output_dir", False):
+            # Выбранная папка недоступна (например, отключён диск) — сообщаем один раз
+            self._warned_output_dir = True
+            self.after_idle(lambda: self._sys_msg(
+                f"⚠️ Папка «{c}» недоступна — файлы сохраняются в {DATA_DIR / 'outputs'}"))
+        d = DATA_DIR / "outputs"; d.mkdir(exist_ok=True); return d
+
+    def _ui(self, fn, *args):
+        """Выполнить fn в потоке интерфейса; безопасно, если окно уже закрыто."""
+        try:
+            self.after(0, fn, *args)
+        except (RuntimeError, tk.TclError):
+            pass
 
     # ==================== BUILD ====================
 
@@ -791,13 +861,13 @@ class ChatApp(_DnDBase):
             self.bind("<Meta-n>", lambda e: self._new_chat())
 
         # Drag & Drop
-        if DND_AVAILABLE:
+        if DND_AVAILABLE and getattr(self, "TkdndVersion", None):
             self.drop_target_register(DND_FILES)
             self.dnd_bind('<<Drop>>', self._on_drop)
 
         # Проверка обновлений при запуске (фоновый поток)
         threading.Thread(target=check_for_updates,
-            args=(lambda info: self.after(0, self._on_update_check, info),),
+            args=(lambda info: self._ui(self._on_update_check, info),),
             daemon=True).start()
 
     def _on_update_check(self, info):
@@ -974,7 +1044,10 @@ class ChatApp(_DnDBase):
     def _export_chat(self):
         if not self.chat_messages: self._sys_msg("Чат пуст"); return
         self._save_current()
-        p = hist.export_chat(self.chat_id, "md")
+        try:
+            p = hist.export_chat(self.chat_id, "md")
+        except OSError as e:
+            self._sys_msg(f"⚠️ Не удалось экспортировать: {e}"); return
         if p: self._sys_msg(f"✓ {Path(p).name}"); self._add_file_link(p)
 
     # ==================== WELCOME ====================
@@ -1045,10 +1118,15 @@ class ChatApp(_DnDBase):
             # Убрать блок рассуждений <think>...</think>
             display_text = re.sub(r'<think>.*?</think>', '', display_text, flags=re.DOTALL).strip()
 
-            url_pattern = r'https?://[^\s\)\]\},<>\"\']+' 
-            urls_in_text = list(dict.fromkeys(re.findall(url_pattern, display_text)))
-            for i, url in enumerate(urls_in_text[:10], 1):
-                display_text = display_text.replace(url, f"[{i}]")
+            urls_in_text = _find_urls(display_text)[:10]
+            if urls_in_text:
+                # Одна замена по регулярке: «a.com» не портит «a.com/x», хвостовая
+                # пунктуация и markdown (**, `) остаются в тексте
+                num = {u: i for i, u in enumerate(urls_in_text, 1)}
+                display_text = re.sub(
+                    _URL_RE, lambda m: (f"[{num[_clean_url(m.group(0))]}]"
+                                        + m.group(0)[len(_clean_url(m.group(0))):])
+                    if _clean_url(m.group(0)) in num else m.group(0), display_text)
             display_text = re.sub(r'\[([^\]]+)\]\(\[(\d+)\]\)', r'\1 [\2]', display_text)
 
         lines = display_text.count("\n") + 1
@@ -1093,10 +1171,11 @@ class ChatApp(_DnDBase):
                         fg_color=C.get("bg3", "#1E1E2E"),
                         text_color=C.get("ok", "#48BB78"),
                         font=ctk.CTkFont(family="Courier", size=max(fs - 1, 10)),
-                        border_width=0, wrap="none", activate_scrollbars=False)
+                        border_width=0, wrap="none", activate_scrollbars=True)
                     code_tb.pack(fill="x", padx=6, pady=(0, 6))
                     code_tb.insert("1.0", code)
                     code_tb.configure(state="disabled")
+                    self._fit_textbox(code_tb, extra=18)  # +место под горизонтальную прокрутку
                     i += 2
                 else:
                     # Обычный текст
@@ -1112,6 +1191,7 @@ class ChatApp(_DnDBase):
                         tb_part.pack(fill="x", padx=8, pady=(1, 1))
                         tb_part.insert("1.0", txt_part)
                         tb_part.configure(state="disabled")
+                        self._fit_textbox(tb_part)
                     i += 1
             tb = None  # no single textbox
         else:
@@ -1122,6 +1202,7 @@ class ChatApp(_DnDBase):
                 activate_scrollbars=False)
             tb.pack(fill="x", padx=8, pady=(1, 3))
             tb.insert("1.0", display_text); tb.configure(state="disabled")
+            self._fit_textbox(tb)
 
         # Keyboard & mouse copy bindings
         def _copy_all():
@@ -1192,11 +1273,47 @@ class ChatApp(_DnDBase):
 
         self._scroll_down()
 
+    def _fit_textbox(self, tb, extra=0, force=False):
+        """Высота CTkTextbox по фактическому числу строк после переноса (вместо оценки
+        «символы / 75», из-за которой длинные ответы обрезались). Пересчитывается при
+        изменении ширины окна; force=True — пересчитать сейчас (стриминг)."""
+        inner = getattr(tb, "_textbox", None)
+        if inner is None:
+            return
+
+        def refit(event=None, force=False):
+            try:
+                if not tb.winfo_exists():
+                    return
+                w = inner.winfo_width()
+                if w <= 1 or (w == getattr(tb, "_fit_w", None) and not force):
+                    return
+                tb._fit_w = w
+                n = inner.count("1.0", "end-1c", "displaylines")
+                n = (n[0] if isinstance(n, tuple) else n) or 0
+                n = max(n + 1, 1)  # count не учитывает последнюю строку
+                line_px = tkfont.Font(font=inner.cget("font")).metrics("linespace")
+                scale = tb._get_widget_scaling() if hasattr(tb, "_get_widget_scaling") else 1.0
+                h = int((n * line_px + 8) / scale) + extra
+                if abs(h - int(tb.cget("height"))) > 1:
+                    tb.configure(height=max(h, 20))
+            except Exception:
+                pass
+
+        if not getattr(tb, "_fit_bound", False):
+            inner.bind("<Configure>", lambda e: refit(e), add="+")
+            tb._fit_bound = True
+        if force:
+            refit(force=True)
+        else:
+            self.after_idle(refit)
+
     def _detect_links(self, bubble, text):
         """Найти URL в тексте и показать как кликабельные номерки."""
         import webbrowser
-        url_pattern = r'https?://[^\s\)\]\},<>\"\']+' 
-        urls = list(dict.fromkeys(re.findall(url_pattern, text)))  # unique, keep order
+        # Ссылки ищем в видимом тексте (без блока рассуждений <think>)
+        visible = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
+        urls = _find_urls(visible)
         if not urls: return
 
         links_frame = ctk.CTkFrame(bubble, fg_color="transparent")
@@ -1283,21 +1400,20 @@ class ChatApp(_DnDBase):
 
     def _on_drop(self, event):
         """Обработка drag & drop файлов."""
-        data = event.data
-        # tkinterdnd2 может передать пути в фигурных скобках или через пробел
-        files = []
-        if '{' in data:
-            # Формат: {/path/to file.pdf} {/another/file.txt}
-            files = re.findall(r'\{([^}]+)\}', data)
-        else:
-            files = data.strip().split()
+        # Список путей в формате Tcl: пути с пробелами — в {фигурных скобках}
+        try:
+            files = list(self.tk.splitlist(event.data))
+        except Exception:
+            files = event.data.split()
+        added = 0
         for fp in files:
             p = Path(fp.strip())
             if p.exists() and p.is_file() and p not in self.attached_files:
                 self.attached_files.append(p)
-        if self.attached_files:
+                added += 1
+        if added:
             self._refresh_files_bar()
-            self._sys_msg(f"📎 {len(files)} файл(ов) добавлено")
+            self._sys_msg(f"📎 {added} файл(ов) добавлено")
 
     def _refresh_files_bar(self):
         for w in self.files_inner.winfo_children(): w.destroy()
@@ -1353,6 +1469,11 @@ class ChatApp(_DnDBase):
         self.input_box.delete("1.0", "end")
         self._last_input_h = 0; self._auto_grow_input()
         if text.startswith("/") and self._cmd(text): return
+        # Агент — до того, как сообщение и вложения уйдут в историю: если ключа нет,
+        # текст возвращается в поле ввода, файлы остаются прикреплёнными
+        if not self.agent and not self._init_agent():
+            self.input_box.insert("1.0", text); self._auto_grow_input()
+            return
         files_show = list(self.attached_files); copied = []
         if self.attached_files:
             copied = self._copy_files(); self.attached_files.clear(); self._refresh_files_bar()
@@ -1467,6 +1588,7 @@ class ChatApp(_DnDBase):
         self._stream_tb.insert("1.0", T("thinking"))
         self._stream_tb.configure(state="disabled")
         self._stream_text = ""
+        self._stream_shown = ""
         self._stream_flush_pending = False
         self._scroll_down()
 
@@ -1495,17 +1617,18 @@ class ChatApp(_DnDBase):
         if '<think>' in self._stream_text and '</think>' not in self._stream_text:
             display = T("thinking")
 
+        display = display or T("thinking")
+        shown = getattr(self, "_stream_shown", "")
         self._stream_tb.configure(state="normal")
-        self._stream_tb.delete("1.0", "end")
-        self._stream_tb.insert("1.0", display or T("thinking"))
+        if shown and display.startswith(shown):
+            # Дописываем только новый фрагмент — без перерисовки всего ответа
+            self._stream_tb.insert("end-1c", display[len(shown):])
+        else:
+            self._stream_tb.delete("1.0", "end")
+            self._stream_tb.insert("1.0", display)
         self._stream_tb.configure(state="disabled")
-
-        fs = self._fs()
-        lines = display.count("\n") + 1
-        for line in display.split("\n"):
-            lines += len(line) // 75
-        height = min(max(lines * (fs + 5) + 6, 24), 600)
-        self._stream_tb.configure(height=height)
+        self._stream_shown = display
+        self._fit_textbox(self._stream_tb, force=True)
         self._scroll_down()
 
     def _process_stream(self, text):
@@ -1525,17 +1648,21 @@ class ChatApp(_DnDBase):
             r = run_agent_stream(
                 self.agent, text,
                 session_config=self.session_config,
-                on_token=lambda chunk: self.after(0, self._append_stream, chunk),
+                on_token=lambda chunk: self._ui(self._append_stream, chunk),
                 stop_event=stop_event,
             )
             answer = r.get("output", "Нет ответа")
             if r.get("stopped"):
-                note = ("⏱ Ответ прерван по таймауту (5 мин)." if timed_out.is_set()
-                        else "■ Генерация остановлена.")
+                if r.get("error"):
+                    note = f"⚠️ Ответ прерван ошибкой: {r['error']}"
+                elif timed_out.is_set():
+                    note = "⏱ Ответ прерван по таймауту (5 мин)."
+                else:
+                    note = "■ Генерация остановлена."
                 answer = f"{answer}\n\n{note}"
-            self.after(0, self._on_stream_done, answer, bool(r.get("stopped")))
+            self._ui(self._on_stream_done, answer, bool(r.get("stopped")))
         except Exception as e:
-            self.after(0, self._on_err, str(e))
+            self._ui(self._on_err, str(e))
         finally:
             _timeout_timer.cancel()
 
@@ -1599,7 +1726,8 @@ class ChatApp(_DnDBase):
             temp = self.settings.get("temperature", 0)
             self.agent = create_claude_agent(api_key=key, base_url=url, model=model_id,
                 use_memory=True, temperature=float(temp),
-                vision_model=self.settings.get("vision_model") or None)
+                vision_model=self.settings.get("vision_model") or None,
+                max_output_tokens=int(self.settings.get("max_output_tokens", 8192)))
             # Новый агент — пустая память: передадим краткую историю текущего чата
             self._new_thread()
             self.status_dot.configure(text_color=C["ok"])

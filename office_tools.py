@@ -15,6 +15,8 @@ import json
 import shutil
 import logging
 import tempfile
+import functools
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
@@ -123,6 +125,58 @@ def _out_path(filename: str) -> Path:
     return OUTPUT_DIR / name
 
 
+def _docx_to_text(doc) -> str:
+    """Текст DOCX в порядке документа: заголовки → «#», таблицы → строки «a | b»."""
+    from docx.text.paragraph import Paragraph
+    from docx.table import Table
+    parts, n_table = [], 0
+    for child in doc.element.body.iterchildren():
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            para = Paragraph(child, doc)
+            text = para.text.strip()
+            if not text:
+                continue
+            style = (para.style.name if para.style is not None else "") or ""
+            m = re.match(r"(?:Heading|Заголовок)\s*(\d)", style, re.IGNORECASE)
+            if m:
+                parts.append(f"{'#' * min(int(m.group(1)), 6)} {text}")
+            elif style.lower() == "title":
+                parts.append(f"# {text}")
+            else:
+                parts.append(text)
+        elif tag == "tbl":
+            n_table += 1
+            rows = [f"--- Таблица {n_table} ---"]
+            for row in Table(child, doc).rows:
+                cells, seen = [], set()
+                for cell in row.cells:  # объединённые ячейки повторяются — берём один раз
+                    if id(cell._tc) in seen:
+                        continue
+                    seen.add(id(cell._tc))
+                    cells.append(cell.text.strip().replace("\n", " "))
+                rows.append(" | ".join(cells))
+            parts.append("\n".join(rows))
+    return "\n\n".join(parts)
+
+
+def _read_csv_auto(filepath: Path):
+    """CSV с автоопределением кодировки и разделителя (в т.ч. «;» из русского Excel).
+    Возвращает (DataFrame, кодировка, разделитель) или (None, None, None)."""
+    fallback = (None, None, None)
+    for enc in ("utf-8-sig", "cp1251", "latin-1"):
+        for sep in (";", ",", "\t", "|"):
+            try:
+                df = pd.read_csv(filepath, encoding=enc, sep=sep, dtype=str)
+            except (UnicodeDecodeError, pd.errors.ParserError):
+                continue
+            if len(df.columns) > 1:
+                return df, enc, sep
+            if fallback[0] is None:
+                fallback = (df, enc, sep)
+    return fallback
+
+
 def _extract_full_text(filename: str) -> str:
     """Извлечь весь текст из файла без ограничений по длине.
     Поддерживает PDF, DOCX, TXT, Excel/CSV и другие текстовые форматы.
@@ -136,13 +190,12 @@ def _extract_full_text(filename: str) -> str:
         if ext == ".pdf":
             if not PDF_AVAILABLE:
                 return "⚠️ PyMuPDF не установлен (pip install pymupdf)"
-            doc = pymupdf.open(str(filepath))
             parts = []
-            for i, page in enumerate(doc):
-                t = page.get_text().strip()
-                if t:
-                    parts.append(f"[Стр. {i + 1}]\n{t}")
-            doc.close()
+            with pymupdf.open(str(filepath)) as doc:
+                for i, page in enumerate(doc):
+                    t = page.get_text().strip()
+                    if t:
+                        parts.append(f"[Стр. {i + 1}]\n{t}")
             if not parts:
                 return "⚠️ PDF не содержит извлекаемого текста (возможно, скан)"
             return "\n\n".join(parts)
@@ -150,30 +203,30 @@ def _extract_full_text(filename: str) -> str:
         elif ext == ".docx":
             if not DOCX_AVAILABLE:
                 return "⚠️ python-docx не установлен (pip install python-docx)"
-            doc = DocxDocument(str(filepath))
-            lines = []
-            for para in doc.paragraphs:
-                if para.text.strip():
-                    lines.append(para.text)
-            return "\n".join(lines)
+            return _docx_to_text(DocxDocument(str(filepath)))
 
         elif ext in (".xlsx", ".xls"):
             if not EXCEL_AVAILABLE:
                 return "⚠️ pandas/openpyxl не установлены"
-            df = pd.read_excel(filepath, dtype=str)
-            return df.fillna("").to_string(index=False)
+            # Все листы; формулы и объединённые ячейки — как в excel_read
+            prepared, missing = _prepare_excel_for_read(filepath)
+            try:
+                sheets = pd.read_excel(prepared, sheet_name=None, dtype=str)
+            finally:
+                _cleanup_normalized(prepared, filepath)
+            out = []
+            for name, df in sheets.items():
+                df = df.dropna(how="all").dropna(axis=1, how="all")
+                out.append(f"=== Лист: {name} ===\n" + df.fillna("").to_string(index=False))
+            return "\n\n".join(out) + _formula_note(missing)
 
         elif ext == ".csv":
             if not EXCEL_AVAILABLE:
                 return "⚠️ pandas не установлен"
-            # Авто-определение кодировки и разделителя
-            for enc in ("utf-8", "cp1251", "latin-1"):
-                try:
-                    df = pd.read_csv(filepath, dtype=str, encoding=enc)
-                    return df.fillna("").to_string(index=False)
-                except UnicodeDecodeError:
-                    continue
-            return "⚠️ Не удалось определить кодировку CSV"
+            df, _enc, _sep = _read_csv_auto(filepath)
+            if df is None:
+                return "⚠️ Не удалось определить кодировку CSV"
+            return df.fillna("").to_string(index=False)
 
         else:
             # Универсальный текстовый fallback
@@ -322,6 +375,29 @@ def _coerce_cell_value(value):
     return value
 
 
+# Правки Excel выполняются по одной: параллельные вызовы инструментов иначе
+# перезаписывают изменения друг друга (load → change → save)
+_EXCEL_WRITE_LOCK = threading.RLock()
+
+
+def _excel_write_locked(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _EXCEL_WRITE_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+_MAX_PREVIEW_CHARS = 10000
+
+
+def _cap(text: str, hint: str = "") -> str:
+    """Ограничить вывод, чтобы не переполнить контекст небольших моделей."""
+    if len(text) <= _MAX_PREVIEW_CHARS:
+        return text
+    return text[:_MAX_PREVIEW_CHARS] + f"\n\n... (обрезано{', ' + hint if hint else ''})"
+
+
 def _cleanup_normalized(tmp_path: Path, original_path: Path) -> None:
     """Удаляет временный нормализованный файл, если он отличается от оригинала."""
     if tmp_path != original_path and tmp_path.exists():
@@ -331,6 +407,7 @@ def _cleanup_normalized(tmp_path: Path, original_path: Path) -> None:
             pass
 
 
+@_excel_write_locked
 def excel_create(filename: str, data: str, sheet_name: str = "Sheet1") -> str:
     """Создать Excel файл с данными.
 
@@ -370,6 +447,7 @@ def excel_create(filename: str, data: str, sheet_name: str = "Sheet1") -> str:
         return f"Ошибка: {e}"
 
 
+@_excel_write_locked
 def excel_add_formulas(filename: str, formulas: str) -> str:
     """Добавить формулы в Excel.
 
@@ -403,6 +481,7 @@ def excel_add_formulas(filename: str, formulas: str) -> str:
         return f"Ошибка: {e}"
 
 
+@_excel_write_locked
 def excel_style(filename: str, styles: str) -> str:
     """Применить стили к Excel.
 
@@ -478,7 +557,7 @@ def excel_read(filename: str, sheet_name: str = None) -> str:
             df = pd.read_excel(normalized, sheet_name=sheet_name or 0, dtype=str)
             df = df.dropna(how="all").dropna(axis=1, how="all")
 
-            preview = df.head(20).to_string(index=False)
+            preview = _cap(df.head(20).to_string(index=False), "слишком широкая таблица")
             return (
                 f"Файл: {filepath.name}\n"
                 f"Строк: {len(df)}\n"
@@ -493,6 +572,7 @@ def excel_read(filename: str, sheet_name: str = None) -> str:
         return f"Ошибка чтения: {e}"
 
 
+@_excel_write_locked
 def excel_edit_cell(filename: str, cell: str, value: str) -> str:
     """Изменить ячейку в Excel.
 
@@ -556,7 +636,9 @@ def excel_from_csv(csv_filename: str, excel_filename: str) -> str:
         for enc in encodings:
             for sep in separators:
                 try:
-                    candidate = pd.read_csv(csv_path, encoding=enc, sep=sep)
+                    # «;» — экспорт русского Excel, там десятичная запятая
+                    candidate = pd.read_csv(csv_path, encoding=enc, sep=sep,
+                                            decimal="," if sep == ";" else ".")
                 except (UnicodeDecodeError, pd.errors.ParserError):
                     continue
                 # Разделитель угадан, только если получилось больше одной колонки
@@ -652,7 +734,7 @@ def excel_read_structured(filename: str, header_rows: int = 2) -> str:
             df.columns = headers[:len(df.columns)]
             df = df.dropna(how="all")
 
-            preview = df.head(20).to_string(index=False)
+            preview = _cap(df.head(20).to_string(index=False), "слишком широкая таблица")
 
             return (
                 f"Файл: {filepath.name}\n"
@@ -752,6 +834,19 @@ def list_files(directory: str = "outputs") -> str:
     return f"[{target}]\n" + "\n".join(lines)
 
 
+def _as_field_list(value) -> list:
+    """Поля сводной: JSON-список, JSON-строка, «Поле» или «Поле1, Поле2» → список строк."""
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value]
+    text = str(value).strip()
+    try:
+        parsed = json.loads(text)
+        return [str(v) for v in parsed] if isinstance(parsed, list) else [str(parsed)]
+    except (json.JSONDecodeError, ValueError):
+        return [p.strip() for p in text.split(",") if p.strip()]
+
+
+@_excel_write_locked
 def excel_create_pivot(
     source_file: str,
     output_file: str,
@@ -797,8 +892,8 @@ def excel_create_pivot(
                     f"({_missing} шт.): сводная была бы неверной." + _formula_note(_missing))
 
         # Парсим поля
-        rows = json.loads(row_fields) if isinstance(row_fields, str) else row_fields
-        cols = json.loads(column_fields) if column_fields and isinstance(column_fields, str) else column_fields
+        rows = _as_field_list(row_fields)
+        cols = _as_field_list(column_fields) if column_fields else None
 
         # Валидация полей
         missing_fields = [f for f in rows if f not in df.columns]
@@ -867,9 +962,10 @@ def excel_create_pivot(
                     cell.border = thin_border
 
             # Автоширина
-            for column in ws.columns:
+            for idx, column in enumerate(ws.columns, 1):
                 max_length = 0
-                column_letter = column[0].column_letter
+                # get_column_letter: у объединённых ячеек заголовка нет column_letter
+                column_letter = get_column_letter(idx)
                 for cell in column:
                     if cell.value:
                         max_length = max(max_length, len(str(cell.value)))
@@ -978,18 +1074,14 @@ def pdf_read(filename: str, max_pages: int = 50) -> str:
         if not filepath:
             return f"Файл не найден: {filename}"
 
-        doc = pymupdf.open(str(filepath))
-        total = len(doc)
-        pages_to_read = min(total, max_pages)
-
         text_parts = []
-        for i in range(pages_to_read):
-            page = doc[i]
-            text = page.get_text()
-            if text.strip():
-                text_parts.append(f"--- Страница {i + 1} ---\n{text.strip()}")
-
-        doc.close()
+        with pymupdf.open(str(filepath)) as doc:
+            total = len(doc)
+            pages_to_read = min(total, max_pages)
+            for i in range(pages_to_read):
+                text = doc[i].get_text()
+                if text.strip():
+                    text_parts.append(f"--- Страница {i + 1} ---\n{text.strip()}")
 
         if not text_parts:
             return f"PDF {filepath.name}: {total} страниц, но текст не извлечён (возможно, скан)"
@@ -997,7 +1089,8 @@ def pdf_read(filename: str, max_pages: int = 50) -> str:
         content = "\n\n".join(text_parts)
         # Ограничиваем вывод
         if len(content) > 15000:
-            content = content[:15000] + f"\n\n... (обрезано, прочитано {pages_to_read}/{total} стр.)"
+            content = (content[:15000] + f"\n\n... (обрезано, прочитано {pages_to_read}/{total} стр.; "
+                       f"весь текст: document_read_part(\"{filepath.name}\", part=1))")
 
         return (
             f"PDF: {filepath.name}\n"
@@ -1022,15 +1115,16 @@ def pdf_info(filename: str) -> str:
         if not filepath:
             return f"Файл не найден: {filename}"
 
-        doc = pymupdf.open(str(filepath))
-        meta = doc.metadata
+        with pymupdf.open(str(filepath)) as doc:
+            meta = doc.metadata
+            n_pages = len(doc)
 
         size_mb = filepath.stat().st_size / (1024 * 1024)
 
         info = [
             f"Файл: {filepath.name}",
             f"Размер: {size_mb:.2f} MB",
-            f"Страниц: {len(doc)}",
+            f"Страниц: {n_pages}",
         ]
 
         if meta:
@@ -1039,7 +1133,6 @@ def pdf_info(filename: str) -> str:
                 if val:
                     info.append(f"{key.capitalize()}: {val}")
 
-        doc.close()
         return "\n".join(info)
     except Exception as e:
         return f"Ошибка: {e}"
@@ -1071,19 +1164,17 @@ def pdf_extract_pages(filename: str, pages: str, output_filename: str) -> str:
             else:
                 page_nums.append(int(part) - 1)
 
-        doc = pymupdf.open(str(filepath))
-        new_doc = pymupdf.open()
-
-        for pn in page_nums:
-            if 0 <= pn < len(doc):
-                new_doc.insert_pdf(doc, from_page=pn, to_page=pn)
-
         output_path = _out_path(output_filename)
-        new_doc.save(str(output_path))
-        new_doc.close()
-        doc.close()
+        with pymupdf.open(str(filepath)) as doc, pymupdf.open() as new_doc:
+            for pn in page_nums:
+                if 0 <= pn < len(doc):
+                    new_doc.insert_pdf(doc, from_page=pn, to_page=pn)
+            extracted = len(new_doc)
+            if not extracted:
+                return f"⚠️ Нет таких страниц: в документе {len(doc)} стр."
+            new_doc.save(str(output_path))
 
-        return f"✓ Извлечено {len(page_nums)} страниц → {output_filename}"
+        return f"✓ Извлечено {extracted} страниц → {output_path}"
     except Exception as e:
         return f"Ошибка: {e}"
 
@@ -1103,30 +1194,10 @@ def docx_read(filename: str) -> str:
             return f"Файл не найден: {filename}"
 
         doc = DocxDocument(str(filepath))
-
-        parts = []
-
-        # Параграфы
-        for para in doc.paragraphs:
-            text = para.text.strip()
-            if text:
-                style = para.style.name if para.style else ""
-                if "Heading" in style:
-                    level = style.replace("Heading ", "").replace("Heading", "1")
-                    parts.append(f"{'#' * int(level)} {text}")
-                else:
-                    parts.append(text)
-
-        # Таблицы
-        for i, table in enumerate(doc.tables):
-            parts.append(f"\n--- Таблица {i + 1} ---")
-            for row in table.rows:
-                cells = [cell.text.strip() for cell in row.cells]
-                parts.append(" | ".join(cells))
-
-        content = "\n\n".join(parts)
+        content = _docx_to_text(doc)
         if len(content) > 15000:
-            content = content[:15000] + "\n\n... (обрезано)"
+            content = (content[:15000] + "\n\n... (обрезано — весь текст: "
+                       f"document_read_part(\"{filepath.name}\", part=1))")
 
         return (
             f"Word: {filepath.name}\n"
@@ -1199,6 +1270,15 @@ def docx_to_pdf(filename: str, output_filename: str = "") -> str:
     )
 
 
+def _open_image(path: Path):
+    """Открыть изображение и сразу закрыть файл (на Windows файл не остаётся заблокированным)."""
+    with Image.open(path) as im:
+        im.load()
+        img = im.copy()
+        img.format = im.format
+    return img
+
+
 def image_info(filename: str) -> str:
     """Получить информацию об изображении: размер, формат, режим.
 
@@ -1213,7 +1293,7 @@ def image_info(filename: str) -> str:
         if not filepath:
             return f"Файл не найден: {filename}"
 
-        img = Image.open(filepath)
+        img = _open_image(filepath)
         size_kb = filepath.stat().st_size / 1024
 
         info = [
@@ -1251,7 +1331,7 @@ def image_resize(filename: str, width: int, height: int = 0, output_filename: st
         if not filepath:
             return f"Файл не найден: {filename}"
 
-        img = Image.open(filepath)
+        img = _open_image(filepath)
 
         if height == 0:
             ratio = width / img.width
@@ -1292,12 +1372,13 @@ def image_convert(filename: str, output_format: str, output_filename: str = "") 
         if not filepath:
             return f"Файл не найден: {filename}"
 
-        img = Image.open(filepath)
+        img = _open_image(filepath)
 
-        # RGBA → RGB для jpg
-        if fmt in ("jpg", "jpeg") and img.mode == "RGBA":
+        # JPEG не поддерживает прозрачность и палитру: прозрачное — на белый фон
+        if fmt in ("jpg", "jpeg") and img.mode not in ("RGB", "L", "CMYK"):
+            rgba = img.convert("RGBA")
             bg = Image.new("RGB", img.size, (255, 255, 255))
-            bg.paste(img, mask=img.split()[3])
+            bg.paste(rgba, mask=rgba.split()[3])
             img = bg
 
         if not output_filename:
@@ -1333,7 +1414,7 @@ def image_crop(filename: str, left: int, top: int, right: int, bottom: int,
         if not filepath:
             return f"Файл не найден: {filename}"
 
-        img = Image.open(filepath)
+        img = _open_image(filepath)
         cropped = img.crop((left, top, right, bottom))
 
         out_name = output_filename or f"cropped_{filepath.name}"
@@ -1369,7 +1450,10 @@ def image_adjust(filename: str, brightness: float = 1.0, contrast: float = 1.0,
         if not filepath:
             return f"Файл не найден: {filename}"
 
-        img = Image.open(filepath)
+        img = _open_image(filepath)
+        # ImageEnhance не работает с палитрой (P) и некоторыми режимами
+        if img.mode not in ("RGB", "RGBA", "L"):
+            img = img.convert("RGBA" if "A" in img.mode or "transparency" in img.info else "RGB")
 
         if brightness != 1.0:
             img = ImageEnhance.Brightness(img).enhance(brightness)
