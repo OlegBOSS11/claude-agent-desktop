@@ -1,0 +1,17 @@
+# Office MCP Server — зависимости (LangChain не нужен)
+# pip install -r requirements-mcp.txt
+
+mcp>=1.2.0
+
+# Excel
+openpyxl>=3.1.0
+pandas>=2.0.0
+
+# PDF
+pymupdf>=1.24.0
+
+# Word
+python-docx>=1.1.0
+
+# Изображения
+Pillow>=10.0.0

@@ -1372,7 +1372,7 @@ class ChatApp(_DnDBase):
             # Синхронизируем OUTPUT_DIR агента с реальным путём GUI
             try:
                 import claude_agent_v3
-                claude_agent_v3.OUTPUT_DIR = self._get_output_dir()
+                claude_agent_v3.set_dirs(output_dir=self._get_output_dir())
             except Exception:
                 pass
             lines = ["[Прикреплённые файлы скопированы. ОБЯЗАТЕЛЬНО прочитай каждый файл через указанный инструмент:]"]
@@ -1591,7 +1591,7 @@ class ChatApp(_DnDBase):
             import claude_agent_v3
             out_dir = self._get_output_dir()
             out_dir.mkdir(parents=True, exist_ok=True)
-            claude_agent_v3.OUTPUT_DIR = out_dir
+            claude_agent_v3.set_dirs(output_dir=out_dir)
         except Exception:
             pass
         try:

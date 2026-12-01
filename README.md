@@ -32,8 +32,11 @@
 ```
 claude-agent-desktop/
 ├── claude_agent_gui.py      # GUI приложение (главный файл)
-├── claude_agent_v3.py       # Движок агента (tools, LangChain)
-├── requirements.txt         # Зависимости
+├── claude_agent_v3.py       # Движок агента (LangChain, веб/bash/python, память)
+├── office_tools.py          # Офисные инструменты (Excel/PDF/Word/картинки), без LangChain
+├── office_mcp_server.py     # Офисные инструменты как MCP-сервер
+├── requirements.txt         # Зависимости десктоп-приложения
+├── requirements-mcp.txt     # Зависимости MCP-сервера (без LangChain)
 ├── build.py                 # Скрипт сборки .exe / .app
 ├── settings.json            # Настройки (создаётся автоматически)
 ├── outputs/                 # Выходные файлы агента
@@ -116,16 +119,90 @@ python build.py
 - **Файлы** — создание, чтение, конвертация CSV → Excel
 - **Память** — контекст сохраняется в рамках сессии
 
+## MCP-сервер: офисные инструменты в любом агенте
+
+`office_mcp_server.py` отдаёт инструменты для Excel, CSV, PDF, Word и изображений
+по протоколу [MCP](https://modelcontextprotocol.io). Их можно подключить к
+Hermes Agent, Claude Desktop, Claude Code, Cursor и другим MCP-клиентам —
+цикл агента, память и разрешения берёт на себя клиент.
+
+```bash
+pip install -r requirements-mcp.txt
+python office_mcp_server.py --output-dir ~/Documents/office-mcp   # проверка запуска (stdio)
+```
+
+**Инструменты (25):**
+- Excel: `excel_read`, `excel_read_structured` (объединённые ячейки, многоуровневые заголовки),
+  `excel_create`, `excel_edit_cell`, `excel_add_formulas`, `excel_style`,
+  `excel_from_csv` (кодировка и разделитель `;` определяются сами),
+  `excel_create_pivot`, `excel_pivot_analyze`
+- PDF / Word: `pdf_read`, `pdf_info`, `pdf_extract_pages`, `docx_read`, `docx_create`, `docx_to_pdf`
+- Длинные документы: `document_read_part` — чтение по частям без обрезки
+- Изображения: `image_view` (показать картинку модели), `image_info`, `image_resize`,
+  `image_convert`, `image_crop`, `image_adjust`
+- Файлы: `list_files`, `view_file`, `create_file`
+
+Чтение принимает полный путь к файлу. Новые файлы создаются только в `--output-dir`.
+`excel_edit_cell`, `excel_add_formulas`, `excel_style` меняют файл на месте, только если он
+лежит в папке вывода; файл в другом месте не трогается — правки сохраняются в его копию
+в папке вывода (путь возвращается в ответе). Инструменты чтения помечены `readOnlyHint`.
+
+Excel: значения формул берутся из сохранённых Excel результатов. Если файл сохранён не
+в Excel (например, после правки формул этими инструментами), вместо пустых ячеек
+показывается текст формулы с предупреждением — пересчитать можно, открыв и сохранив
+файл в Excel или LibreOffice. Коды с ведущими нулями («007») и длинные номера остаются
+текстом.
+Bash, Python, веб-поиск и браузер в MCP-сервер не входят — у клиентов есть свои.
+
+### Hermes Agent
+
+`~/.hermes/config.yaml`:
+
+```yaml
+mcp_servers:
+  office:
+    command: "python"
+    args: ["/путь/к/claude-agent-desktop/office_mcp_server.py",
+           "--output-dir", "/home/user/Documents/office-mcp"]
+    trust: untrusted   # подтверждение для инструментов, изменяющих файлы
+```
+
+После изменения конфига: `/reload mcp` в чате Hermes.
+
+### Claude Desktop / Claude Code / Cursor
+
+```json
+{
+  "mcpServers": {
+    "office": {
+      "command": "python",
+      "args": ["/путь/к/claude-agent-desktop/office_mcp_server.py",
+               "--output-dir", "/Users/me/Documents/office-mcp"]
+    }
+  }
+}
+```
+
+Claude Code: `claude mcp add office -- python /путь/к/office_mcp_server.py --output-dir ~/office-mcp`
+
+### По HTTP
+
+```bash
+python office_mcp_server.py --http 8765   # http://127.0.0.1:8765/mcp (только localhost)
+```
+
 ## Безопасность
 
-- Bash: заблокированы `rm -rf /`, `sudo`, `fork bomb`, `curl|bash` и др.
-- Python: запрещены `socket`, `http.server`, `smtplib` и другие сетевые модули
-- Файлы: path traversal невозможен, запись только в `outputs/`
-- API-ключ хранится в `settings.json` локально (не передаётся третьим лицам)
+- Bash и Python: мягкий фильтр опасных команд (`rm -rf /`, `sudo`, `exec`, `os.system`…) —
+  это **не песочница**, код выполняется с правами пользователя
+- Веб: запросы к локальным и внутренним адресам блокируются (в т.ч. после редиректов)
+- Файлы: новые файлы создаются только в `outputs/`
+- API-ключ хранится в системном хранилище (Keychain / Credential Manager / Secret Service)
+  через `keyring`; без него — в `settings.json` с правами только для владельца
 
 ## Требования
 
-- Python 3.9+
+- Python 3.9+ (MCP-сервер — Python 3.10+)
 - macOS 10.15+ или Windows 10+
 - API-ключ от Claude-совместимого прокси
 
