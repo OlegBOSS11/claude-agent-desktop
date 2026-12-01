@@ -891,7 +891,7 @@ class ChatApp(_DnDBase):
         self.attach_btn.bind("<Enter>", _show_tip)
         self.attach_btn.bind("<Leave>", _hide_tip)
 
-        self.input_box = ctk.CTkTextbox(inner, height=44, corner_radius=12,
+        self.input_box = _MsgTextbox(inner, height=44, corner_radius=12,
             fg_color=C["bg_input"], border_color=C["border"], border_width=1,
             text_color=C["text"], font=self._f(0), wrap="word",
             activate_scrollbars=False)
@@ -1460,6 +1460,11 @@ class ChatApp(_DnDBase):
                 if not px:
                     line_px = tkfont.Font(font=inner.cget("font")).metrics("linespace")
                     px = line_px
+                # + рамка и внутренние отступы tk.Text (иначе последняя строка обрезается)
+                try:
+                    px += 2 * (int(inner.cget("borderwidth")) + int(inner.cget("pady")))
+                except (tk.TclError, ValueError):
+                    px += 4
                 scale = tb._get_widget_scaling() if hasattr(tb, "_get_widget_scaling") else 1.0
                 h = int((px + 8) / scale) + extra
                 capped = h > MAX_TEXTBOX_H
@@ -1631,7 +1636,8 @@ class ChatApp(_DnDBase):
 
         def run():
             self._bottom_pending = False
-            self._bottom_now()
+            if self._near_bottom():  # пользователь мог за это время прокрутить вверх
+                self._bottom_now()
         self.after(30, run)
 
     def _wheel_units(self, e):
