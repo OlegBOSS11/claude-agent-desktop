@@ -89,7 +89,11 @@ def _resolve_file(filename: str, must_exist: bool = True) -> Optional[Path]:
 
     Возвращает Path или None если файл не найден.
     """
-    p = Path(str(filename or "").strip())
+    # Кавычки — из «Копировать как путь» в Проводнике Windows; «~» — домашняя папка
+    raw = str(filename or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        raw = raw[1:-1].strip()
+    p = Path(os.path.expanduser(raw)) if raw else Path("")
     candidates: list = []
 
     if not p.name:
@@ -117,12 +121,32 @@ def _resolve_file(filename: str, must_exist: bool = True) -> Optional[Path]:
     return None
 
 
-def _out_path(filename: str) -> Path:
-    """Путь для СОЗДАВАЕМОГО файла: всегда внутри OUTPUT_DIR (без абсолютных путей и ../)."""
+def _out_path(filename: str, unique: bool = False) -> Path:
+    """Путь для СОЗДАВАЕМОГО файла: всегда внутри OUTPUT_DIR (без абсолютных путей и ../).
+    unique=True — если файл уже есть, берётся свободное имя (name_1.ext, …)."""
     name = Path(str(filename).replace("\\", "/")).name
     if not name or name in (".", ".."):
         raise ValueError(f"Некорректное имя файла: {filename!r}")
-    return OUTPUT_DIR / name
+    path = OUTPUT_DIR / name
+    return _unique_path(path) if unique else path
+
+
+def _unique_path(path: Path) -> Path:
+    """Свободное имя: report.xlsx → report_1.xlsx, report_2.xlsx… (существующее не перезаписывается)."""
+    n, candidate = 1, path
+    while candidate.exists():
+        candidate = path.with_name(f"{path.stem}_{n}{path.suffix}")
+        n += 1
+    return candidate
+
+
+def _renamed_note(wanted: str, actual: Path) -> str:
+    """Пояснение, если файл сохранён под другим именем, т.к. запрошенное уже занято."""
+    wanted_name = Path(str(wanted).replace("\\", "/")).name
+    if not wanted_name or actual.name == wanted_name:
+        return ""
+    return (f"\nℹ️ Файл {wanted_name} уже существует и не перезаписан — "
+            f"сохранено как {actual.name}")
 
 
 def _docx_to_text(doc) -> str:
@@ -202,7 +226,10 @@ def _read_csv_auto(filepath: Path):
     Все значения читаются как текст (коды «007» не теряют нули).
     Возвращает (DataFrame, кодировка, разделитель) или (None, None, None)."""
     raw = Path(filepath).read_bytes()
-    for enc in ("utf-8-sig", "cp1251", "latin-1"):
+    # UTF-16 с BOM — «Текст Юникод» из Excel и выгрузки некоторых систем
+    encodings = (("utf-16",) if raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+                 else ("utf-8-sig", "cp1251", "latin-1"))
+    for enc in encodings:
         try:
             text = raw.decode(enc)
         except UnicodeDecodeError:
@@ -276,14 +303,56 @@ def _read_text_file(filepath: Path) -> Optional[str]:
     return raw.decode("latin-1")
 
 
+def _df_to_text(df) -> str:
+    """Таблица → компактный текст «a | b | c» по строкам (без выравнивания пробелами:
+    to_string() дополняет каждую строку до ширины самой длинной ячейки)."""
+    df = df.fillna("")
+    header = ["" if str(c).startswith("Unnamed:") else str(c) for c in df.columns]
+    lines = [" | ".join(header)]
+    lines.extend(" | ".join(str(v) for v in row)
+                 for row in df.itertuples(index=False, name=None))
+    return "\n".join(lines)
+
+
+# Кэш извлечённого текста: document_read_part вызывается по разу на каждую часть
+_TEXT_CACHE: dict = {}
+_TEXT_CACHE_MAX_ITEMS = 8
+_TEXT_CACHE_MAX_CHARS = 50_000_000
+_TEXT_CACHE_LOCK = threading.Lock()
+
+
 def _extract_full_text(filename: str) -> str:
     """Извлечь весь текст из файла без ограничений по длине.
     Поддерживает PDF, DOCX, TXT, Excel/CSV и другие текстовые форматы.
+    Результат кэшируется по (путь, время изменения, размер).
     """
     filepath = _resolve_file(filename)
     if not filepath:
         return f"⚠️ Файл не найден: {filename}"
 
+    try:
+        st = filepath.stat()
+        key = (str(filepath.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+    if key is not None:
+        with _TEXT_CACHE_LOCK:
+            if key in _TEXT_CACHE:
+                _TEXT_CACHE[key] = _TEXT_CACHE.pop(key)  # свежий — в конец
+                return _TEXT_CACHE[key]
+
+    text = _extract_text_uncached(filepath)
+
+    if key is not None and not text.startswith("⚠️") and len(text) <= _TEXT_CACHE_MAX_CHARS:
+        with _TEXT_CACHE_LOCK:
+            _TEXT_CACHE[key] = text
+            while (len(_TEXT_CACHE) > _TEXT_CACHE_MAX_ITEMS
+                   or sum(map(len, _TEXT_CACHE.values())) > _TEXT_CACHE_MAX_CHARS):
+                _TEXT_CACHE.pop(next(iter(_TEXT_CACHE)))  # самый давний
+    return text
+
+
+def _extract_text_uncached(filepath: Path) -> str:
     ext = filepath.suffix.lower()
     try:
         if ext == ".pdf":
@@ -316,7 +385,7 @@ def _extract_full_text(filename: str) -> str:
             out = []
             for name, df in sheets.items():
                 df = df.dropna(how="all").dropna(axis=1, how="all")
-                out.append(f"=== Лист: {name} ===\n" + df.fillna("").to_string(index=False))
+                out.append(f"=== Лист: {name} ===\n" + _df_to_text(df))
             return "\n\n".join(out) + _formula_note(missing)
 
         elif ext == ".csv":
@@ -325,7 +394,7 @@ def _extract_full_text(filename: str) -> str:
             df, _enc, _sep = _read_csv_auto(filepath)
             if df is None:
                 return "⚠️ Не удалось определить кодировку CSV"
-            return df.fillna("").to_string(index=False)
+            return _df_to_text(df)
 
         else:
             # Универсальный текстовый fallback (UTF-8 / cp1251)
@@ -409,6 +478,33 @@ def _formula_cells_with_cached_value(filepath: Path):
         return None
 
 
+_XLSX_PREP_RE = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?(?:f|mergeCell)[\s/>]")
+
+
+def _xlsx_has_formulas_or_merges(filepath: Path) -> Optional[bool]:
+    """Есть ли на листах формулы или объединённые ячейки (быстрый поиск по XML).
+    None — если разобрать файл не удалось."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(filepath) as z:
+            for name in z.namelist():
+                if not (name.startswith("xl/worksheets/") and name.endswith(".xml")):
+                    continue
+                tail = b""
+                with z.open(name) as f:
+                    while True:
+                        block = f.read(1 << 20)
+                        if not block:
+                            break
+                        if _XLSX_PREP_RE.search(tail + block):
+                            return True
+                        tail = block[-64:]
+        return False
+    except Exception as e:
+        logger.debug(f"Не удалось просмотреть XML листов: {e}")
+        return None
+
+
 def _prepare_excel_for_read(filepath: Path):
     """
     Готовит КОПИЮ книги для чтения через pandas (оригинал не меняется):
@@ -422,6 +518,8 @@ def _prepare_excel_for_read(filepath: Path):
     """
     if filepath.suffix.lower() not in (".xlsx", ".xlsm"):
         return filepath, 0  # .xls и др. читает pandas напрямую
+    if _xlsx_has_formulas_or_merges(filepath) is False:
+        return filepath, 0  # быстрый путь: без двух полных загрузок книги
     try:
         wb_val = openpyxl.load_workbook(filepath, data_only=True)
         wb_f = openpyxl.load_workbook(filepath, data_only=False)
@@ -483,8 +581,9 @@ def _formula_note(missing: int) -> str:
 
 
 def _editable_copy(filepath: Path):
-    """Файлы вне OUTPUT_DIR/WORK_DIR не изменяются на месте: правки идут в копию
-    в OUTPUT_DIR (с уникальным именем). Возвращает (путь для правки, пояснение)."""
+    """Файлы в OUTPUT_DIR и WORK_DIR правятся на месте; файлы вне этих папок не
+    изменяются — правки идут в копию в OUTPUT_DIR (с уникальным именем).
+    Возвращает (путь для правки, пояснение; пустое — если правка на месте)."""
     rp = filepath.resolve()
     for root in (OUTPUT_DIR.resolve(), WORK_DIR.resolve()):
         if rp == root or root in rp.parents:
@@ -502,6 +601,61 @@ def _editable_copy(filepath: Path):
 def _load_for_edit(filepath: Path):
     """Открыть книгу для изменения (макросы .xlsm сохраняются)."""
     return openpyxl.load_workbook(filepath, keep_vba=filepath.suffix.lower() == ".xlsm")
+
+
+def _edit_sheet(wb, sheet_name: Optional[str] = None):
+    """Лист для правки: по имени или первый (тот же, что читают excel_read и др.)."""
+    if sheet_name:
+        if sheet_name not in wb.sheetnames:
+            raise ValueError(f"лист {sheet_name!r} не найден. Листы: {', '.join(wb.sheetnames)}")
+        return wb[sheet_name]
+    return wb.worksheets[0]
+
+
+def _apply_excel_edit(filepath: Path, sheet_name: Optional[str], apply) -> tuple:
+    """Правка книги: копия (если файл вне рабочих папок) → apply(ws) → сохранение.
+    При ошибке созданная копия удаляется. Возвращает (путь, пояснение о копии)."""
+    target, copy_note = _editable_copy(filepath)
+    try:
+        wb = _load_for_edit(target)
+        apply(_edit_sheet(wb, sheet_name))
+        wb.save(target)
+    except Exception:
+        if copy_note:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        raise
+    return target, copy_note
+
+
+def _check_color(value, key: str) -> str:
+    """Цвет «4472C4» / «#4472C4» / «FF4472C4» → aRGB-строка для openpyxl."""
+    s = str(value).strip().lstrip("#")
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8}", s):
+        raise ValueError(f"{key}: нужен hex-цвет, напр. \"4472C4\" (получено {value!r})")
+    return s.upper()
+
+
+def _check_cell(cell: str) -> str:
+    """Адрес одной ячейки («B5»); иначе ValueError."""
+    from openpyxl.utils.cell import coordinate_from_string
+    c = str(cell).strip().upper().replace("$", "")
+    try:
+        coordinate_from_string(c)
+    except Exception:
+        raise ValueError(f"некорректный адрес ячейки {cell!r} — нужен вида \"B5\"") from None
+    return c
+
+
+# Управляющие символы, недопустимые в XML ячейки (openpyxl отказывается сохранять книгу)
+_ILLEGAL_XML_RE = re.compile(r"[\000-\010\013\014\016-\037]")
+
+
+def _clean_cell_text(value):
+    """Текст для ячейки: без недопустимых символов; иначе значение как есть."""
+    return _ILLEGAL_XML_RE.sub("", value) if isinstance(value, str) else value
 
 
 def _coerce_cell_value(value):
@@ -587,7 +741,7 @@ def excel_create(filename: str, data: Union[str, list], sheet_name: str = "Sheet
             for col_idx, value in enumerate(row_data, 1):
                 if isinstance(value, (dict, list, tuple)):
                     value = json.dumps(value, ensure_ascii=False)  # вложенное — как текст
-                ws.cell(row=row_idx, column=col_idx, value=value)
+                ws.cell(row=row_idx, column=col_idx, value=_clean_cell_text(value))
 
         # Автоширина колонок
         for column in ws.columns:
@@ -598,9 +752,9 @@ def excel_create(filename: str, data: Union[str, list], sheet_name: str = "Sheet
                     max_length = max(max_length, len(str(cell.value)))
             ws.column_dimensions[column_letter].width = min(max_length + 2, 50)
 
-        filepath = _out_path(filename)
+        filepath = _out_path(filename, unique=True)
         wb.save(filepath)
-        return f"✓ Excel создан: {filepath} ({len(rows)} строк)"
+        return f"✓ Excel создан: {filepath} ({len(rows)} строк){_renamed_note(filename, filepath)}"
     except json.JSONDecodeError as e:
         return f"Ошибка парсинга JSON data: {e}"
     except Exception as e:
@@ -608,14 +762,16 @@ def excel_create(filename: str, data: Union[str, list], sheet_name: str = "Sheet
 
 
 @_excel_write_locked
-def excel_add_formulas(filename: str, formulas: str) -> str:
+def excel_add_formulas(filename: str, formulas: str, sheet_name: Optional[str] = None) -> str:
     """Добавить формулы в Excel.
 
-    Файл вне папки вывода не меняется: правки сохраняются в его копию (путь — в ответе).
+    Файл в папке вывода или рабочей папке меняется на месте; файл в другом месте
+    не меняется — правки сохраняются в его копию (путь — в ответе).
 
     Args:
         filename: Имя файла
         formulas: JSON-массив, например: [{"cell": "C2", "formula": "=A2+B2"}]
+        sheet_name: Имя листа (опционально, по умолчанию — первый)
     """
     if not EXCEL_AVAILABLE:
         return "Ошибка: openpyxl не установлен"
@@ -624,17 +780,23 @@ def excel_add_formulas(filename: str, formulas: str) -> str:
         filepath = _resolve_file(filename)
         if not filepath:
             return f"Файл не найден: {filename}"
-        filepath, copy_note = _editable_copy(filepath)
 
-        wb = _load_for_edit(filepath)
-        ws = wb.active
+        # Аргументы проверяются ДО копирования/правки файла
+        formula_list = json.loads(formulas) if isinstance(formulas, str) else formulas
+        if isinstance(formula_list, dict):
+            formula_list = [formula_list]
+        if not isinstance(formula_list, list) or not all(
+                isinstance(i, dict) and "cell" in i and "formula" in i for i in formula_list):
+            return ('Ошибка: formulas должен быть JSON-массивом вида '
+                    '[{"cell": "C2", "formula": "=A2+B2"}]')
+        items = [(_check_cell(i["cell"]), i["formula"]) for i in formula_list]
 
-        formula_list = json.loads(formulas)
-        for item in formula_list:
-            ws[item["cell"]] = item["formula"]
+        def apply(ws):
+            for cell, formula in items:
+                ws[cell] = formula
 
-        wb.save(filepath)
-        return f"✓ Добавлено {len(formula_list)} формул в {filepath}{copy_note}"
+        filepath, copy_note = _apply_excel_edit(filepath, sheet_name, apply)
+        return f"✓ Добавлено {len(items)} формул в {filepath}{copy_note}"
     except json.JSONDecodeError as e:
         return f"Ошибка парсинга JSON formulas: {e}"
     except Exception as e:
@@ -642,16 +804,18 @@ def excel_add_formulas(filename: str, formulas: str) -> str:
 
 
 @_excel_write_locked
-def excel_style(filename: str, styles: str) -> str:
+def excel_style(filename: str, styles: str, sheet_name: Optional[str] = None) -> str:
     """Применить стили к Excel.
 
-    Файл вне папки вывода не меняется: правки сохраняются в его копию (путь — в ответе).
+    Файл в папке вывода или рабочей папке меняется на месте; файл в другом месте
+    не меняется — правки сохраняются в его копию (путь — в ответе).
 
     Args:
         filename: Имя файла
         styles: JSON со стилями. Поддерживаемые ключи:
             header_row (int), header_color (hex), header_font_color (hex),
             freeze_panes (str, напр. "A2"), borders (bool)
+        sheet_name: Имя листа (опционально, по умолчанию — первый)
     """
     if not EXCEL_AVAILABLE:
         return "Ошибка: openpyxl не установлен"
@@ -660,37 +824,47 @@ def excel_style(filename: str, styles: str) -> str:
         filepath = _resolve_file(filename)
         if not filepath:
             return f"Файл не найден: {filename}"
-        filepath, copy_note = _editable_copy(filepath)
 
-        wb = _load_for_edit(filepath)
-        ws = wb.active
-
-        style_dict = json.loads(styles)
-
+        # Аргументы проверяются ДО копирования/правки файла
+        style_dict = json.loads(styles) if isinstance(styles, str) else styles
+        if not isinstance(style_dict, dict):
+            return 'Ошибка: styles должен быть JSON-объектом, напр. {"header_row": 1, "borders": true}'
+        header_row = None
         if "header_row" in style_dict:
-            header_row = style_dict["header_row"]
-            bg_color = style_dict.get("header_color", "4472C4")
-            font_color = style_dict.get("header_font_color", "FFFFFF")
+            header_row = int(style_dict["header_row"])
+            if header_row < 1:
+                return "Ошибка: header_row должен быть ≥ 1"
+            bg_color = _check_color(style_dict.get("header_color", "4472C4"), "header_color")
+            font_color = _check_color(style_dict.get("header_font_color", "FFFFFF"),
+                                      "header_font_color")
+        freeze = style_dict.get("freeze_panes")
+        if freeze:
+            freeze = _check_cell(freeze)
 
-            for cell in ws[header_row]:
-                cell.font = Font(bold=True, color=font_color)
-                cell.fill = PatternFill(start_color=bg_color, end_color=bg_color, fill_type="solid")
-                cell.alignment = Alignment(horizontal="center", vertical="center")
+        def apply(ws):
+            if header_row is not None:
+                for cell in ws[header_row]:
+                    cell.font = Font(bold=True, color=font_color)
+                    cell.fill = PatternFill(start_color=bg_color, end_color=bg_color,
+                                            fill_type="solid")
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
 
-        if "freeze_panes" in style_dict:
-            ws.freeze_panes = style_dict["freeze_panes"]
+            if "freeze_panes" in style_dict:
+                ws.freeze_panes = freeze or None
 
-        if style_dict.get("borders", False):
-            thin_border = Border(
-                left=Side(style='thin'), right=Side(style='thin'),
-                top=Side(style='thin'), bottom=Side(style='thin')
-            )
-            for row in ws.iter_rows():
-                for cell in row:
-                    cell.border = thin_border
+            if style_dict.get("borders", False):
+                thin_border = Border(
+                    left=Side(style='thin'), right=Side(style='thin'),
+                    top=Side(style='thin'), bottom=Side(style='thin')
+                )
+                for row in ws.iter_rows():
+                    for cell in row:
+                        cell.border = thin_border
 
-        wb.save(filepath)
+        filepath, copy_note = _apply_excel_edit(filepath, sheet_name, apply)
         return f"✓ Стили применены к {filepath}{copy_note}"
+    except json.JSONDecodeError as e:
+        return f"Ошибка парсинга JSON styles: {e}"
     except Exception as e:
         return f"Ошибка: {e}"
 
@@ -733,10 +907,12 @@ def excel_read(filename: str, sheet_name: Optional[str] = None) -> str:
 
 
 @_excel_write_locked
-def excel_edit_cell(filename: str, cell: str, value: Union[str, int, float]) -> str:
+def excel_edit_cell(filename: str, cell: str, value: Union[str, int, float],
+                    sheet_name: Optional[str] = None) -> str:
     """Изменить ячейку в Excel.
 
-    Файл вне папки вывода не меняется: правки сохраняются в его копию (путь — в ответе).
+    Файл в папке вывода или рабочей папке меняется на месте; файл в другом месте
+    не меняется — правки сохраняются в его копию (путь — в ответе).
 
     Автоматически определяет тип: число, формула или строка.
 
@@ -744,6 +920,7 @@ def excel_edit_cell(filename: str, cell: str, value: Union[str, int, float]) -> 
         filename: Имя файла
         cell: Адрес ячейки (напр. "A1", "B5")
         value: Значение (строка, число или формула начинающаяся с =)
+        sheet_name: Имя листа (опционально, по умолчанию — первый)
     """
     if not EXCEL_AVAILABLE:
         return "Ошибка: openpyxl не установлен"
@@ -752,16 +929,17 @@ def excel_edit_cell(filename: str, cell: str, value: Union[str, int, float]) -> 
         filepath = _resolve_file(filename)
         if not filepath:
             return f"Файл не найден: {filename}"
-        filepath, copy_note = _editable_copy(filepath)
-
-        wb = _load_for_edit(filepath)
-        ws = wb.active
+        cell = _check_cell(cell)  # до копирования/правки файла
 
         # Авто-приведение типов (коды с ведущими нулями остаются текстом)
         parsed_value: Any = _coerce_cell_value(value)
+        if isinstance(parsed_value, str) and not parsed_value.startswith("="):
+            parsed_value = _ILLEGAL_XML_RE.sub("", parsed_value)
 
-        ws[cell] = parsed_value
-        wb.save(filepath)
+        def apply(ws):
+            ws[cell] = parsed_value
+
+        filepath, copy_note = _apply_excel_edit(filepath, sheet_name, apply)
 
         type_label = ("формула" if isinstance(parsed_value, str) and parsed_value.startswith("=")
                       else type(parsed_value).__name__)
@@ -798,22 +976,35 @@ def excel_from_csv(csv_filename: str, excel_filename: str) -> str:
         # коды с ведущими нулями («007») остаются текстом
         decimal_comma = sep == ";"
         for col in df.columns:
-            df[col] = _csv_column_to_numbers(df[col], decimal_comma)
+            df[col] = _csv_column_to_numbers(df[col], decimal_comma).map(_clean_cell_text)
+        df.columns = [_clean_cell_text(str(c)) for c in df.columns]
 
-        excel_path = _out_path(excel_filename)
+        # Текст, начинающийся с «=» («=== Итог ===»), openpyxl записал бы как формулу
+        formula_like = []
+        for j, col in enumerate(df.columns):
+            s = df.iloc[:, j]
+            mask = s.map(lambda v: isinstance(v, str) and v.startswith("="))
+            formula_like.extend((i + 2, j + 1) for i in mask.to_numpy().nonzero()[0])
+            if col.startswith("="):
+                formula_like.append((1, j + 1))
+
+        excel_path = _out_path(excel_filename, unique=True)
 
         with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
             df.to_excel(writer, index=False, sheet_name='Data')
             ws = writer.sheets['Data']
+            for r, c in formula_like:
+                ws.cell(row=r, column=c).data_type = "s"  # как текст, не формула
             for cell in ws[1]:
                 cell.font = Font(bold=True)
                 cell.fill = PatternFill(start_color="4472C4", fill_type="solid")
 
         return (
-            f"✓ Создан {excel_filename}\n"
+            f"✓ Создан {excel_path}\n"
             f"  Строк: {len(df)}, Колонок: {len(df.columns)}\n"
             f"  Кодировка: {enc}, Разделитель: "
             + (repr(sep) if len(df.columns) > 1 else "нет (одна колонка)")
+            + _renamed_note(excel_filename, excel_path)
         )
     except Exception as e:
         return f"Ошибка: {e}"
@@ -873,14 +1064,17 @@ def excel_read_structured(filename: str, header_rows: int = 2,
         normalized, missing = _prepare_excel_for_read(filepath)
 
         try:
-            wb = openpyxl.load_workbook(normalized)
-            # Тот же лист, что читает pandas ниже (а не wb.active — он может быть другим)
-            ws = wb[sheet_name] if sheet_name else wb.worksheets[0]
-            title = ws.title
+            # read_only: нужны только строки заголовков — без полной загрузки книги
+            wb = openpyxl.load_workbook(normalized, read_only=True)
+            try:
+                # Тот же лист, что читает pandas ниже (а не wb.active — он может быть другим)
+                ws = wb[sheet_name] if sheet_name else wb.worksheets[0]
+                title = ws.title
 
-            headers = (extract_multilevel_headers(ws, max_header_rows=header_rows)
-                       if header_rows else [])
-            wb.close()
+                headers = (extract_multilevel_headers(ws, max_header_rows=header_rows)
+                           if header_rows else [])
+            finally:
+                wb.close()
 
             df = pd.read_excel(normalized, sheet_name=title, skiprows=header_rows,
                                header=None, dtype=str)
@@ -908,21 +1102,18 @@ def excel_read_structured(filename: str, header_rows: int = 2,
 
 
 def create_file(path: str, content: str) -> str:
-    """Создать текстовый файл в outputs/.
+    """Создать текстовый файл в outputs/ (существующий файл не перезаписывается —
+    новый получает свободное имя, оно указано в ответе).
 
     Args:
         path: Имя файла (будет создан в outputs/)
         content: Содержимое файла
     """
     try:
-        # Безопасность: только имя файла, без path traversal
-        safe_name = Path(path).name
-        if not safe_name:
-            return "Ошибка: некорректное имя файла"
-
-        file_path = OUTPUT_DIR / safe_name
+        # Безопасность: только имя файла, без path traversal (в т.ч. «..\\» из Windows)
+        file_path = _out_path(path, unique=True)
         file_path.write_text(content, encoding="utf-8")
-        return f"✓ Файл создан: {file_path}"
+        return f"✓ Файл создан: {file_path}{_renamed_note(path, file_path)}"
     except Exception as e:
         return f"Ошибка: {e}"
 
@@ -1054,6 +1245,8 @@ def excel_create_pivot(
             # Без значений формул агрегаты были бы неверными — не считаем молча
             return ("⚠️ В исходном файле есть формулы без вычисленных значений "
                     f"({_missing} шт.): сводная была бы неверной." + _formula_note(_missing))
+        # Заголовки-числа и даты («2024») → строки: поля передаются строками
+        df.columns = [str(c) for c in df.columns]
 
         # Парсим поля
         rows = _as_field_list(row_fields)
@@ -1080,6 +1273,14 @@ def excel_create_pivot(
             if not values:
                 return ("Ошибка: нет числовых колонок для агрегации — укажите value_field.\n"
                         f"Доступные колонки: {', '.join(map(str, df.columns))}")
+        elif agg_func != "count" and not pd.api.types.is_numeric_dtype(df[values]):
+            # Числа, сохранённые текстом («1 200,50»), → числа; иначе sum склеил бы строки
+            converted = _csv_column_to_numbers(df[values], decimal_comma=True)
+            numeric = pd.to_numeric(converted, errors="coerce")
+            if numeric.notna().sum() != df[values].notna().sum():
+                return (f"Ошибка: колонка «{values}» содержит не только числа — "
+                        f"агрегация {agg_func} невозможна (подойдёт agg_func=\"count\")")
+            df[values] = numeric
 
         # Создаём сводную
         pivot_params = {
@@ -1098,7 +1299,7 @@ def excel_create_pivot(
         pivot = df.pivot_table(**pivot_params)
 
         # Сохраняем с форматированием
-        output_path = _out_path(output_file)
+        output_path = _out_path(output_file, unique=True)
 
         with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
             pivot.to_excel(writer, sheet_name='Сводная')
@@ -1149,7 +1350,7 @@ def excel_create_pivot(
         total_cols = len(pivot.columns) if hasattr(pivot, 'columns') else 1
 
         return (
-            f"✓ Сводная таблица: {output_file}\n\n"
+            f"✓ Сводная таблица: {output_path}{_renamed_note(output_file, output_path)}\n\n"
             f"Строки: {', '.join(rows)}\n"
             f"Столбцы: {', '.join(cols) if cols else 'нет'}\n"
             f"Агрегация: {agg_func}({value_field or ', '.join(map(str, values))})\n"
@@ -1187,6 +1388,7 @@ def excel_pivot_analyze(source_file: str) -> str:
             # Без значений формул агрегаты были бы неверными — не считаем молча
             return ("⚠️ В исходном файле есть формулы без вычисленных значений "
                     f"({_missing} шт.): сводная была бы неверной." + _formula_note(_missing))
+        df.columns = [str(c) for c in df.columns]  # как в excel_create_pivot
 
         analysis = []
         analysis.append(f"Файл: {source_path.name}")
@@ -1336,9 +1538,10 @@ def pdf_extract_pages(filename: str, pages: str, output_filename: str) -> str:
         if not filepath:
             return f"Файл не найден: {filename}"
 
-        output_path = _out_path(output_filename)
+        output_path = _out_path(output_filename, unique=True)
         with pymupdf.open(str(filepath)) as doc, pymupdf.open() as new_doc:
             # Парсим номера страниц: «1,3,5-10», «10-5» (обратный порядок), «7-» (до конца)
+            n_pages = len(doc)
             page_nums = []
             for part in str(pages).replace(";", ",").split(","):
                 part = part.strip()
@@ -1347,8 +1550,13 @@ def pdf_extract_pages(filename: str, pages: str, output_filename: str) -> str:
                 m = re.fullmatch(r"(\d*)\s*[-–]\s*(\d*)", part)
                 if m and (m.group(1) or m.group(2)):
                     start = int(m.group(1) or 1)
-                    end = int(m.group(2) or len(doc))
+                    end = int(m.group(2) or n_pages)
+                    if max(start, end) < 1 or min(start, end) > n_pages:
+                        continue  # диапазон целиком вне документа
                     step = 1 if end >= start else -1
+                    # Обрезаем до документа: «1-999999999» не строит огромный список
+                    start = min(max(start, 1), n_pages)
+                    end = min(max(end, 1), n_pages)
                     page_nums.extend(range(start - 1, end - 1 + step, step))
                 elif part.isdigit():
                     page_nums.append(int(part) - 1)
@@ -1363,7 +1571,8 @@ def pdf_extract_pages(filename: str, pages: str, output_filename: str) -> str:
                 return f"⚠️ Нет таких страниц: в документе {len(doc)} стр."
             new_doc.save(str(output_path))
 
-        return f"✓ Извлечено {extracted} страниц → {output_path}"
+        return (f"✓ Извлечено {extracted} страниц → {output_path}"
+                f"{_renamed_note(output_filename, output_path)}")
     except Exception as e:
         return f"Ошибка: {e}"
 
@@ -1436,10 +1645,11 @@ def docx_create(filename: str, content: str, title: str = "") -> str:
             else:
                 doc.add_paragraph(line_stripped)
 
-        output_path = _out_path(filename)
+        output_path = _out_path(filename, unique=True)
         doc.save(str(output_path))
 
-        return f"✓ Word создан: {filename} ({len(doc.paragraphs)} параграфов)"
+        return (f"✓ Word создан: {output_path} ({len(doc.paragraphs)} параграфов)"
+                f"{_renamed_note(filename, output_path)}")
     except Exception as e:
         return f"Ошибка: {e}"
 
@@ -1482,22 +1692,50 @@ _IMAGE_FORMATS = {
 
 def _image_out_path(out_name: str, fmt: Optional[str], src: Path):
     """Путь и формат Pillow для сохранения. Нет расширения → берётся из fmt или исходника;
-    fmt задан, а расширение другое → расширение заменяется на правильное."""
+    fmt задан, а расширение другое → расширение заменяется на правильное.
+    Существующий файл не перезаписывается: (свободный путь, формат, пояснение)."""
     path = _out_path(out_name)
     ext_fmt = _IMAGE_FORMATS.get(path.suffix.lower().lstrip("."))
     if fmt:
         pil_fmt, ext = _IMAGE_FORMATS[fmt]
         if not ext_fmt or ext_fmt[0] != pil_fmt:
             path = path.with_name(path.name + ext) if not path.suffix else path.with_suffix(ext)
-        return path, pil_fmt
-    if ext_fmt:
-        return path, ext_fmt[0]
-    src_fmt = _IMAGE_FORMATS.get(src.suffix.lower().lstrip("."), ("PNG", ".png"))
-    return path.with_name(path.name + src_fmt[1]), src_fmt[0]
+    elif ext_fmt:
+        pil_fmt = ext_fmt[0]
+    else:
+        src_fmt = _IMAGE_FORMATS.get(src.suffix.lower().lstrip("."), ("PNG", ".png"))
+        path, pil_fmt = path.with_name(path.name + src_fmt[1]), src_fmt[0]
+    unique = _unique_path(path)
+    return unique, pil_fmt, _renamed_note(path.name, unique)
+
+
+_HIGH_BIT_MODES = ("I;16", "I;16L", "I;16B", "I;16N", "I", "F")
+
+
+def _to_8bit(img):
+    """16/32-битное изображение (I;16, I, F) → 8-битное «L» с сохранением яркостей
+    (простой convert("L"/"RGB") обрезает всё выше 255 — картинка становится белой)."""
+    if img.mode not in _HIGH_BIT_MODES:
+        return img
+    im = img.convert("I") if img.mode.startswith("I;16") else img
+    lo, hi = im.getextrema()
+    if lo >= 0 and hi <= 255:
+        scale, offset = 1.0, 0.0  # 8-битные данные в широком режиме
+    elif img.mode.startswith("I;16") and lo >= 0:
+        scale, offset = 255 / 65535, 0.0
+    else:
+        scale = 255 / (hi - lo) if hi > lo else 1.0
+        offset = -lo * scale
+    out = im.point(lambda v: v * scale + offset).convert("L")
+    out.info = dict(img.info)
+    return out
 
 
 def _image_for_format(img, pil_fmt: str):
     """Привести режим изображения к поддерживаемому форматом (RGBA→JPEG, CMYK→PNG и т.п.)."""
+    if img.mode in _HIGH_BIT_MODES and not (
+            pil_fmt == "TIFF" or (pil_fmt == "PNG" and img.mode.startswith("I;16"))):
+        img = _to_8bit(img)
     mode = img.mode
     if pil_fmt == "JPEG":
         if mode in ("RGB", "L", "CMYK"):
@@ -1517,8 +1755,31 @@ def _image_for_format(img, pil_fmt: str):
     return img
 
 
+def _color_family(mode: str) -> str:
+    if mode in ("RGB", "RGBA", "RGBX", "RGBa", "P", "PA"):
+        return "rgb"
+    if mode in ("1", "L", "LA", "La") or mode in _HIGH_BIT_MODES:
+        return "gray"
+    return mode
+
+
 def _save_image(img, out_path: Path, pil_fmt: str) -> None:
-    _image_for_format(img, pil_fmt).save(out_path, format=pil_fmt)
+    """Сохранить с ICC-профилем (цвета фото с телефона не «выцветают») и без
+    лишней потери качества JPEG/WEBP."""
+    out = _image_for_format(img, pil_fmt)
+    params = {}
+    icc = img.info.get("icc_profile")
+    # Профиль подходит, только если цветовая модель не изменилась (CMYK-профиль ≠ RGB)
+    if _color_family(out.mode) != _color_family(img.mode):
+        if out is not img:
+            out.info.pop("icc_profile", None)  # PNG иначе возьмёт его из info
+    elif icc and pil_fmt in ("JPEG", "PNG", "WEBP", "TIFF"):
+        params["icc_profile"] = icc
+    if pil_fmt == "JPEG":
+        params["quality"] = 95
+    elif pil_fmt == "WEBP":
+        params["quality"] = 90
+    out.save(out_path, format=pil_fmt, **params)
 
 
 def image_info(filename: str) -> str:
@@ -1584,7 +1845,7 @@ def image_resize(filename: str, width: int, height: int = 0, output_filename: st
             height = max(1, round(img.height * ratio))
 
         # Без output_filename — новый файл, исходник не перезаписывается
-        out_path, pil_fmt = _image_out_path(output_filename or f"resized_{filepath.name}",
+        out_path, pil_fmt, name_note = _image_out_path(output_filename or f"resized_{filepath.name}",
                                             None, filepath)
 
         n_frames = 1
@@ -1609,7 +1870,7 @@ def image_resize(filename: str, width: int, height: int = 0, output_filename: st
         img.close()
 
         frames_note = f", кадров: {n_frames}" if n_frames > 1 else ""
-        return f"✓ {out_path.name}: {width}×{height} px{frames_note}"
+        return f"✓ {out_path.name}: {width}×{height} px{frames_note}{name_note}"
     except Exception as e:
         return f"Ошибка: {e}"
 
@@ -1636,13 +1897,13 @@ def image_convert(filename: str, output_format: str, output_filename: str = "") 
 
         img = _open_image(filepath)
 
-        out_path, pil_fmt = _image_out_path(output_filename or filepath.stem, fmt, filepath)
+        out_path, pil_fmt, name_note = _image_out_path(output_filename or filepath.stem, fmt, filepath)
         # Режим приводится к формату (JPEG: прозрачное — на белый фон; CMYK → RGB для PNG…)
         _save_image(img, out_path, pil_fmt)
         img.close()
 
         size_kb = out_path.stat().st_size / 1024
-        return f"✓ {out_path.name} ({size_kb:.1f} KB)"
+        return f"✓ {out_path.name} ({size_kb:.1f} KB){name_note}"
     except Exception as e:
         return f"Ошибка: {e}"
 
@@ -1677,14 +1938,14 @@ def image_crop(filename: str, left: int, top: int, right: int, bottom: int,
                     f"нужно left < right, top < bottom; изображение {img.width}×{img.height} px")
         cropped = img.crop(box)
 
-        out_path, pil_fmt = _image_out_path(output_filename or f"cropped_{filepath.name}",
+        out_path, pil_fmt, name_note = _image_out_path(output_filename or f"cropped_{filepath.name}",
                                             None, filepath)
         _save_image(cropped, out_path, pil_fmt)
 
         img.close()
         cropped.close()
 
-        return f"✓ {out_path.name}: {box[2] - box[0]}×{box[3] - box[1]} px"
+        return f"✓ {out_path.name}: {box[2] - box[0]}×{box[3] - box[1]} px{name_note}"
     except Exception as e:
         return f"Ошибка: {e}"
 
@@ -1710,7 +1971,7 @@ def image_adjust(filename: str, brightness: float = 1.0, contrast: float = 1.0,
         if not filepath:
             return f"Файл не найден: {filename}"
 
-        img = _open_image(filepath)
+        img = _to_8bit(_open_image(filepath))  # 16 бит → 8 бит без «засветки»
         # ImageEnhance не работает с палитрой (P) и некоторыми режимами
         if img.mode not in ("RGB", "RGBA", "L"):
             img = img.convert("RGBA" if "A" in img.mode or "transparency" in img.info else "RGB")
@@ -1724,7 +1985,7 @@ def image_adjust(filename: str, brightness: float = 1.0, contrast: float = 1.0,
         if rotate:
             img = img.rotate(rotate, expand=True)
 
-        out_path, pil_fmt = _image_out_path(output_filename or f"adjusted_{filepath.name}",
+        out_path, pil_fmt, name_note = _image_out_path(output_filename or f"adjusted_{filepath.name}",
                                             None, filepath)
         out_name = out_path.name
         _save_image(img, out_path, pil_fmt)
@@ -1736,7 +1997,7 @@ def image_adjust(filename: str, brightness: float = 1.0, contrast: float = 1.0,
         if sharpness != 1.0: changes.append(f"резкость={sharpness}")
         if rotate: changes.append(f"поворот={rotate}°")
 
-        return f"✓ {out_name}: {', '.join(changes)}"
+        return f"✓ {out_name}: {', '.join(changes)}{name_note}"
     except Exception as e:
         return f"Ошибка: {e}"
 

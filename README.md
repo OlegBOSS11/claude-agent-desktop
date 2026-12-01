@@ -135,10 +135,28 @@ temperature не передаётся автоматически.
 Hermes Agent, Claude Desktop, Claude Code, Cursor и другим MCP-клиентам —
 цикл агента, память и разрешения берёт на себя клиент.
 
+### Установка (один раз)
+
+Нужен Python 3.10+. Отдельное окружение, чтобы клиенты запускали сервер с нужными пакетами:
+
 ```bash
-pip install -r requirements-mcp.txt
-python office_mcp_server.py --output-dir ~/Documents/office-mcp   # проверка запуска (stdio)
+cd claude-agent-desktop
+python -m venv .venv-mcp
+# macOS / Linux
+.venv-mcp/bin/pip install -r requirements-mcp.txt
+# Windows
+.venv-mcp\Scripts\pip install -r requirements-mcp.txt
 ```
+
+В конфигурациях ниже указывайте **полные пути**:
+- Python: `/путь/claude-agent-desktop/.venv-mcp/bin/python`
+  (Windows: `C:\путь\claude-agent-desktop\.venv-mcp\Scripts\python.exe`)
+- сервер: `/путь/claude-agent-desktop/office_mcp_server.py`
+- папка для создаваемых файлов: флаг `--output-dir` или переменная `OFFICE_MCP_OUTPUT_DIR`
+
+В JSON на Windows обратные слэши удваиваются (`C:\\Users\\me\\...`) или заменяются на `/`.
+Большие Excel-файлы обрабатываются небыстро — где клиент позволяет, увеличьте таймаут
+вызова инструмента (примеры ниже).
 
 **Инструменты (25):**
 - Excel: `excel_read`, `excel_read_structured` (объединённые ячейки, многоуровневые заголовки),
@@ -151,10 +169,13 @@ python office_mcp_server.py --output-dir ~/Documents/office-mcp   # провер
   `image_convert`, `image_crop`, `image_adjust`
 - Файлы: `list_files`, `view_file`, `create_file`
 
-Чтение принимает полный путь к файлу. Новые файлы создаются только в `--output-dir`.
+Чтение принимает полный путь к файлу (можно с `~` и в кавычках). Новые файлы создаются
+только в `--output-dir` и не перезаписывают существующие: при совпадении имени файл
+сохраняется как `имя_1.xlsx`, путь возвращается в ответе.
 `excel_edit_cell`, `excel_add_formulas`, `excel_style` меняют файл на месте, только если он
-лежит в папке вывода; файл в другом месте не трогается — правки сохраняются в его копию
-в папке вывода (путь возвращается в ответе). Инструменты чтения помечены `readOnlyHint`.
+лежит в папке вывода или рабочей папке; файл в другом месте не трогается — правки
+сохраняются в его копию в папке вывода (путь возвращается в ответе). По умолчанию
+правится первый лист, другой можно указать в `sheet_name`. Инструменты чтения помечены `readOnlyHint`.
 
 Excel: значения формул берутся из сохранённых Excel результатов. Если файл сохранён не
 в Excel (например, после правки формул этими инструментами), вместо пустых ячеек
@@ -163,6 +184,50 @@ Excel: значения формул берутся из сохранённых 
 текстом.
 Bash, Python, веб-поиск и браузер в MCP-сервер не входят — у клиентов есть свои.
 
+### Claude Code (CLI)
+
+```bash
+claude mcp add --scope user office -- /путь/.venv-mcp/bin/python /путь/office_mcp_server.py --output-dir ~/Documents/office-mcp
+claude mcp list          # office: ✔ Connected
+```
+
+`--` обязателен: всё после него передаётся серверу. `--scope user` — во всех проектах,
+`--scope project` — запись в `.mcp.json` проекта. В сессии: `/mcp`; инструменты называются
+`mcp__office__excel_read` и т.д.
+
+**В этом репозитории уже есть `.mcp.json`**: если запустить `claude` из корня проекта,
+Claude Code предложит включить сервер `office`. Он использует `python3` (или Python из
+переменной `OFFICE_MCP_PYTHON`) и папку `outputs/` (или `OFFICE_MCP_OUTPUT_DIR`), например:
+
+```bash
+export OFFICE_MCP_PYTHON="$PWD/.venv-mcp/bin/python"   # Windows: set OFFICE_MCP_PYTHON=...\python.exe
+claude
+```
+
+### Claude Desktop
+
+Settings → Developer → Edit Config (файл `claude_desktop_config.json`:
+macOS `~/Library/Application Support/Claude/`, Windows `%APPDATA%\Claude\`):
+
+```json
+{
+  "mcpServers": {
+    "office": {
+      "command": "C:/путь/claude-agent-desktop/.venv-mcp/Scripts/python.exe",
+      "args": ["C:/путь/claude-agent-desktop/office_mcp_server.py",
+               "--output-dir", "C:/Users/me/Documents/office-mcp"]
+    }
+  }
+}
+```
+
+После правки полностью закройте и откройте приложение. Тот же формат подходит для Cursor
+(`~/.cursor/mcp.json`).
+
+**claude.ai в браузере и мобильное приложение** локальные серверы не поддерживают — им нужен
+публичный HTTPS-адрес с авторизацией. У этого сервера авторизации нет, выставлять его в
+интернет (например, через туннель) не стоит: он читает и пишет файлы на вашем компьютере.
+
 ### Hermes Agent
 
 `~/.hermes/config.yaml`:
@@ -170,34 +235,43 @@ Bash, Python, веб-поиск и браузер в MCP-сервер не вх�
 ```yaml
 mcp_servers:
   office:
-    command: "python"
-    args: ["/путь/к/claude-agent-desktop/office_mcp_server.py",
-           "--output-dir", "/home/user/Documents/office-mcp"]
-    trust: untrusted   # подтверждение для инструментов, изменяющих файлы
+    command: "/путь/claude-agent-desktop/.venv-mcp/bin/python"
+    args: ["/путь/claude-agent-desktop/office_mcp_server.py",
+           "--output-dir", "/home/me/Documents/office-mcp"]
+    trust: untrusted   # подтверждать инструменты, которые меняют файлы
+    timeout: 600       # таймаут вызова инструмента, с
 ```
 
-После изменения конфига: `/reload mcp` в чате Hermes.
+Затем `/reload mcp` в чате (или перезапустите `hermes chat`). Инструменты называются
+`mcp_office_<имя>`. С `trust: untrusted` Hermes спрашивает подтверждение для инструментов
+без пометки «только чтение».
 
-### Claude Desktop / Claude Code / Cursor
+### DeepSeek Harness
 
-```json
-{
-  "mcpServers": {
-    "office": {
-      "command": "python",
-      "args": ["/путь/к/claude-agent-desktop/office_mcp_server.py",
-               "--output-dir", "/Users/me/Documents/office-mcp"]
-    }
-  }
-}
+Строка в `~/.dsh/profiles/<профиль>/cordis.patch.yml` (для всех профилей — `~/.dsh/cordis.patch.yml`):
+
+```yaml
+- insert:
+    - id: mcp-office
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: office
+        transport: stdio
+        command: /путь/claude-agent-desktop/.venv-mcp/bin/python
+        args: ['/путь/claude-agent-desktop/office_mcp_server.py', '--output-dir', '/home/me/Documents/office-mcp']
+        toolCallTimeoutMs: 300000   # по умолчанию 60 с
 ```
 
-Claude Code: `claude mcp add office -- python /путь/к/office_mcp_server.py --output-dir ~/office-mcp`
+Перезапустите `dsh`. Если в файле стоит `[]`, замените его, а не дописывайте ниже.
+Инструменты называются `mcp__office__<имя>`. Harness в предварительной версии —
+формат и совместимость версий `dsh` и плагина могут меняться.
 
 ### По HTTP
 
+Для клиентов, которые подключаются по URL:
+
 ```bash
-python office_mcp_server.py --http 8765   # http://127.0.0.1:8765/mcp (только localhost)
+/путь/.venv-mcp/bin/python office_mcp_server.py --http 8765   # http://127.0.0.1:8765/mcp (только localhost)
 ```
 
 ## Безопасность
