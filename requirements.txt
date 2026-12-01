@@ -3,6 +3,7 @@
 
 # GUI
 customtkinter>=5.2.0
+tkinterdnd2>=0.4.0        # перетаскивание файлов (необязательно)
 
 # LangChain Agent
 langchain>=1.0.0

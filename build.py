@@ -89,6 +89,13 @@ def build(target):
                 "claude_agent_v3", "office_tools"]:
         cmd.extend(["--hidden-import", mod])
 
+    # Перетаскивание файлов: библиотека tkdnd (бинарные файлы) должна попасть в сборку
+    try:
+        import tkinterdnd2  # noqa: F401
+        cmd.extend(["--collect-all", "tkinterdnd2"])
+    except ImportError:
+        print("  tkinterdnd2 не установлен — перетаскивание файлов в сборке будет отключено")
+
     cmd.append(str(main))
 
     print(f"\n  Запускаю сборку (2-7 минут)...\n")
