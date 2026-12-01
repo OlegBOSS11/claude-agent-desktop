@@ -1259,7 +1259,7 @@ def pdf_read(filename: str, max_pages: int = 50) -> str:
         text_parts = []
         with pymupdf.open(str(filepath)) as doc:
             total = len(doc)
-            pages_to_read = min(total, max_pages)
+            pages_to_read = min(total, max(int(max_pages), 1))
             for i in range(pages_to_read):
                 text = doc[i].get_text()
                 if text.strip():

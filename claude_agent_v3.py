@@ -304,9 +304,28 @@ def _is_safe_url(url: str) -> Optional[str]:
         # и проверяем КАЖДЫЙ полученный адрес
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         err, _ips = _resolve_public(hostname, port)
+        if err and err.startswith("⛔ Не удалось разрешить") and _goes_via_proxy(parsed):
+            # Сеть только через прокси (без прямого DNS): имя разрешит прокси.
+            # Числовые адреса резолвятся локально и проверены выше; внутренние
+            # однословные имена и .local/.lan/.internal не пропускаем.
+            host = hostname.lower().rstrip(".")
+            if "." in host and not host.endswith((".local", ".lan", ".internal",
+                                                  ".localdomain", ".home", ".corp")):
+                return None
         return err
     except Exception:
         return "⛔ Некорректный URL"
+
+
+def _goes_via_proxy(parsed) -> bool:
+    """Запрос к этому адресу пойдёт через системный прокси (HTTP(S)_PROXY / настройки ОС)."""
+    try:
+        proxies = urllib.request.getproxies()
+        if parsed.scheme not in proxies:
+            return False
+        return not urllib.request.proxy_bypass(parsed.hostname or "")
+    except Exception:
+        return False
 
 
 def _ip_is_forbidden(ip) -> bool:

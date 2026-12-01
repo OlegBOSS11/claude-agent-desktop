@@ -1370,14 +1370,17 @@ class ChatApp(_DnDBase):
                 line_px = tkfont.Font(font=inner.cget("font")).metrics("linespace")
                 scale = tb._get_widget_scaling() if hasattr(tb, "_get_widget_scaling") else 1.0
                 h = int((n * line_px + 8) / scale) + extra
-                if h > MAX_TEXTBOX_H:
+                capped = h > MAX_TEXTBOX_H
+                if capped:
                     # Очень длинный текст: ограниченная высота + собственная прокрутка
                     h = MAX_TEXTBOX_H
-                    if not getattr(tb, "_scrollbars_activated", True):
-                        tb._scrollbars_activated = True
-                        tb._check_if_scrollbars_needed()
+                    tb._scrollbars_activated = True
                 if abs(h - int(tb.cget("height"))) > 1:
                     tb.configure(height=max(h, 20))
+                if capped:
+                    # Проверяем нужность полосы прокрутки ПОСЛЕ уменьшения высоты,
+                    # иначе CustomTkinter считает, что весь текст и так виден
+                    tb.after(50, tb._check_if_scrollbars_needed)
             except Exception:
                 pass
 
