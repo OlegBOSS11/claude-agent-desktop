@@ -35,13 +35,33 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 import urllib.request
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:  # python-dotenv не обязателен (например, для MCP-сервера)
+    def load_dotenv(*args, **kwargs):
+        return False
 
-from langchain_openai import ChatOpenAI
-from langchain.agents import create_agent
-from langchain_core.tools import tool
-from langchain_community.tools import DuckDuckGoSearchRun
-from langgraph.checkpoint.memory import MemorySaver
+# LangChain нужен только десктоп-агенту. MCP-сервер (office_mcp_server.py)
+# использует инструменты этого модуля как обычные функции и работает без него.
+try:
+    from langchain_openai import ChatOpenAI
+    from langchain.agents import create_agent
+    from langchain_core.tools import tool
+    from langgraph.checkpoint.memory import MemorySaver
+    LANGCHAIN_AVAILABLE = True
+except ImportError:
+    LANGCHAIN_AVAILABLE = False
+    ChatOpenAI = create_agent = MemorySaver = None
+
+    def tool(fn):
+        """Замена @tool без LangChain: функция остаётся функцией, .func — она же."""
+        fn.func = fn
+        return fn
+
+try:
+    from langchain_community.tools import DuckDuckGoSearchRun
+except ImportError:
+    DuckDuckGoSearchRun = None
 
 # Excel библиотеки
 try:
@@ -213,6 +233,8 @@ EXCEL:
   если нужен полный анализ без обрезки — инструмент сам разобьёт на части и синтезирует ответ
 - Признаки что нужен document_analyze_full: "проанализируй весь", "не обрезай", "весь документ",
   "полный анализ", документ > 10 страниц, или если pdf_read вернул "(обрезано)"
+- document_read_part: прочитать конкретную часть длинного документа (когда нужен
+  точный текст, а не сводка) — части читай по порядку
 
 PDF:
 - Для быстрого чтения (первые страницы): pdf_read
@@ -2089,6 +2111,32 @@ def browser_screenshot(filename: str = "screenshot.png") -> str:
 # ============ AGENT ============
 
 @tool
+def document_read_part(filename: str, part: int = 1, part_size: int = 6000) -> str:
+    """Прочитать длинный документ ПО ЧАСТЯМ, без обрезки (PDF, DOCX, TXT, XLSX, CSV).
+
+    Возвращает часть номер `part` и общее число частей. Читай части по порядку
+    (1, 2, 3…), пока не дойдёшь до последней, делая заметки по каждой.
+
+    Args:
+        filename: Имя файла или полный путь
+        part: Номер части, начиная с 1
+        part_size: Размер части в символах (по умолчанию 6000 ≈ 1500–2000 токенов)
+    """
+    text = _extract_full_text(filename)
+    if text.startswith("⚠️"):
+        return text
+    part_size = min(max(int(part_size), 1000), 50000)
+    chunks = _chunk_text(text, chunk_size=part_size, overlap=min(300, part_size // 10))
+    n = len(chunks)
+    part = int(part)
+    if part < 1 or part > n:
+        return f"⚠️ Нет части {part}: в документе {n} частей (1…{n})"
+    tail = "" if part == n else f"\n\n[Дальше: document_read_part(\"{filename}\", part={part + 1})]"
+    return (f"📄 {Path(filename).name} — часть {part} из {n} "
+            f"(всего {len(text):,} символов)\n{'─' * 40}\n{chunks[part - 1]}{tail}")
+
+
+@tool
 def document_analyze_full(filename: str, task: str, chunk_size: int = 3000) -> str:
     """Полный анализ длинного документа методом Map-Reduce — без обрезки.
 
@@ -2230,8 +2278,8 @@ ALL_TOOLS = [
     docx_read, docx_create, docx_to_pdf,
     # Изображения
     image_info, image_resize, image_convert, image_crop, image_adjust, image_analyze,
-    # Длинные документы (Map-Reduce)
-    document_analyze_full,
+    # Длинные документы (Map-Reduce и чтение по частям)
+    document_analyze_full, document_read_part,
 ]
 
 # Добавить браузерные инструменты если Selenium доступен
@@ -2259,6 +2307,8 @@ def create_claude_agent(
         use_memory: Использовать MemorySaver для сохранения контекста
         vision_model: Модель для image_analyze (по умолчанию — VISION_MODEL или model)
     """
+    if not LANGCHAIN_AVAILABLE:
+        raise ImportError("Для агента нужен LangChain: pip install -r requirements.txt")
     api_key = api_key or os.getenv("PROXYAPI_KEY")
     if not api_key:
         raise ValueError("Добавьте PROXYAPI_KEY в .env файл")
