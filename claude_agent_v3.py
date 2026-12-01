@@ -1486,6 +1486,44 @@ _active_streams: Dict[str, threading.Thread] = {}
 _active_streams_lock = threading.Lock()
 
 
+def _repair_dangling_tool_calls(agent, config: Dict[str, Any]) -> None:
+    """Если прерванный (стоп/ошибка) ход оставил в checkpoint вызов инструмента без
+    ответа, следующий запрос API отклонит («tool_calls must be followed by tool
+    messages»). Дописываем недостающие ToolMessage: результат из незафиксированных
+    записей, если инструмент успел отработать, иначе — пометку о прерывании."""
+    checkpointer = getattr(agent, "checkpointer", None)
+    if not checkpointer:
+        return
+    try:
+        from langchain_core.messages import AIMessage, ToolMessage
+        tup = checkpointer.get_tuple(config)
+        if tup is None:
+            return
+        msgs = (tup.checkpoint.get("channel_values") or {}).get("messages") or []
+        answered = {m.tool_call_id for m in msgs if isinstance(m, ToolMessage)}
+        last_ai = next((m for m in reversed(msgs) if isinstance(m, AIMessage)), None)
+        if last_ai is None or not last_ai.tool_calls:
+            return
+        missing = [tc for tc in last_ai.tool_calls if tc.get("id") not in answered]
+        if not missing:
+            return
+        pending = {}
+        for write in (tup.pending_writes or []):
+            if len(write) >= 3 and write[1] == "messages":
+                vals = write[2] if isinstance(write[2], list) else [write[2]]
+                for v in vals:
+                    if isinstance(v, ToolMessage):
+                        pending[v.tool_call_id] = v
+        fixes = [pending.get(tc["id"]) or ToolMessage(
+                     content="⛔ Выполнение инструмента прервано (остановка/ошибка).",
+                     tool_call_id=tc["id"], name=tc.get("name"))
+                 for tc in missing]
+        agent.update_state(config, {"messages": fixes}, as_node="tools")
+        logger.info(f"Checkpoint: дописано {len(fixes)} ответ(ов) на прерванные вызовы инструментов")
+    except Exception as e:
+        logger.warning(f"Не удалось восстановить checkpoint после прерывания: {e}")
+
+
 def run_agent_stream(
     agent,
     query: str,
@@ -1543,6 +1581,7 @@ def run_agent_stream(
     if prev is not None and prev.is_alive():
         logger.info("Ожидаем завершения предыдущего (остановленного) хода этого потока")
         prev.join(timeout=LLM_TIMEOUT)
+    _repair_dangling_tool_calls(agent, config)
 
     worker = threading.Thread(target=_worker, name="agent-stream", daemon=True)
     with _active_streams_lock:
