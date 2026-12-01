@@ -1353,10 +1353,12 @@ class ChatApp(_DnDBase):
         for fp in self.attached_files:
             dest = out / fp.name
             try:
-                shutil.copy2(fp, dest)
+                # Файл уже в папке outputs — копировать не нужно
+                if not (dest.exists() and fp.resolve() == dest.resolve()):
+                    shutil.copy2(fp, dest)
                 dest_paths.append(dest)
-            except Exception:
-                pass
+            except Exception as e:
+                self._sys_msg(f"⚠️ Не удалось прикрепить {fp.name}: {e}")
         return dest_paths
 
     # ==================== INPUT ====================
@@ -1484,7 +1486,14 @@ class ChatApp(_DnDBase):
 
     def _process_stream(self, text):
         # Автоматический таймаут 5 минут — предотвращает вечное зависание UI
-        _timeout_timer = threading.Timer(300, self._stop_event.set)
+        stop_event = self._stop_event
+        timed_out = threading.Event()
+
+        def _on_timeout():
+            timed_out.set()
+            stop_event.set()
+
+        _timeout_timer = threading.Timer(300, _on_timeout)
         _timeout_timer.daemon = True
         _timeout_timer.start()
         try:
@@ -1493,16 +1502,32 @@ class ChatApp(_DnDBase):
                 self.agent, text,
                 session_config=self.session_config,
                 on_token=lambda chunk: self.after(0, self._append_stream, chunk),
-                stop_event=self._stop_event,
+                stop_event=stop_event,
             )
-            self.after(0, self._on_stream_done, r.get("output", "Нет ответа"))
+            answer = r.get("output", "Нет ответа")
+            if r.get("stopped"):
+                note = ("⏱ Ответ прерван по таймауту (5 мин)." if timed_out.is_set()
+                        else "■ Генерация остановлена.")
+                answer = f"{answer}\n\n{note}"
+            self.after(0, self._on_stream_done, answer, bool(r.get("stopped")))
         except Exception as e:
             self.after(0, self._on_err, str(e))
         finally:
             _timeout_timer.cancel()
 
-    def _on_stream_done(self, answer):
+    def _on_stream_done(self, answer, stopped=False):
         """Стриминг завершён — заменить стриминг-пузырь на нормальный."""
+        if stopped:
+            # Прерванный ход может оставить в checkpoint вызов инструмента без
+            # ответа — следующий запрос на том же thread_id API отклонит.
+            # Начинаем новый поток памяти агента.
+            try:
+                from claude_agent_v3 import make_session_config
+                self.session_config = make_session_config(
+                    f"gui_{self.chat_id[:8]}_{uuid.uuid4().hex[:6]}")
+            except ImportError:
+                pass
+            answer += "\n(Контекст агента сброшен из-за прерывания.)"
         # Удаляем стриминг-пузырь
         if hasattr(self, '_stream_outer') and self._stream_outer.winfo_exists():
             self._stream_outer.destroy()
